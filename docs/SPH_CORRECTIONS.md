@@ -1,40 +1,83 @@
 # SPH State, Coupling, and Search Corrections
 
-This note records the current SPH coupling, observation, search and runtime boundary-sample contracts. The search and robustness notes originated in the September 2026 review; the current coupling schedule supersedes its endpoint impulse correction. Verification results belong to the tests and source revision actually executed.
+FunDEM advances SPH with drift-kick-drift (DKD) and solids with
+kick-drift-kick (KDK). These sections describe how the solver schedules
+coupling, preserves boundary samples, and exposes common-time observations.
 
-This note distinguishes committed numerical integration from current-time observations. FunDEM keeps SPH drift-kick-drift (DKD) and DEM kick-drift-kick (KDK); it does not claim to implement every feature of SPHinXsys.
+| Type | Responsibility |
+| --- | --- |
+| [`SPHDEM`](../src/solver/SPHDEM.h) | Owns fluid settings, the multirate clock, LS–SPH coupling and observation storage. |
+| [`SPHParticle`](../src/particle/SPHParticle.h) | Holds one fluid particle's kinematics, thermodynamic fields and constraint flags. |
+| [`virtualParticle`](../src/particle/virtualParticle.h) | Holds one owner-local wall quadrature sample, its current kinematics and sample force. |
+| [`sphInteraction.h`](../src/interaction/sphInteraction.h) | Defines the shared stage inputs, search validity, per-owner loads, CPU interaction stages and wall sampling. |
 
 ## 1. One current-time observation scope
 
 Affected code: `solver::observeCurrentState`, `solver::writeOutput`, and the SPH output-snapshot hooks in `src/solver/SPHDEM.cpp`.
 
-An SPH acoustic interval spans `N` DEM steps. The fluid now advances first to the acoustic endpoint, then the solids catch up using `N` ordinary substeps. During those substeps the internal fluid state can therefore be ahead of the public DEM clock. Reading integration buffers directly is not a synchronized observation.
+An SPH acoustic interval spans `N` DEM steps. The fluid advances first to the
+acoustic endpoint, and solids reach it through `N` ordinary substeps. An
+observer presents the fluid at the public DEM time during those substeps.
 
 `observeCurrentState(callback)` provides one common-time host view for scientific output and viewport data. Nested output reuses that view. On exit, including callback exceptions, leading host buffers are restored without changing the numerical continuation. Reentrant `step`, `solve`, and `initialize` are rejected during an observation. The callback receives a const solver; mutating it through a separately captured alias is outside the observer contract.
 
-For an observation inside an acoustic interval, the solver retains its acoustic-start state and uses:
+The compact acoustic-start record contains only position, velocity and
+density on both host and device. For an observation inside an interval,
+the solver uses these start values and the integrated endpoint:
 
 - the DKD quadratic from stored endpoint positions and velocities: `x(s) = (1-s)*x0 + s*x1 - 0.5*H*s*(1-s)*(v1-v0)` for interval fraction `s`;
 - linear velocity and density interpolation, with pressure recomputed from the equation of state;
-- the unchanged acoustic-interval free-surface classification and interval-average density rate; only position, velocity, and density need acoustic-start storage because free-surface classification is updated before that storage is captured;
-- jet flags evaluated at visible time, and virtual-boundary geometry rebuilt from the actual current solid pose;
-- current rigid-point velocity for visible virtual particles, with acceleration averaged over the completed DEM samples in the current interval (instantaneous kinematics when no samples exist), rather than exposing raw device accumulator sums.
+- the acoustic-interval free-surface classification and the mean density
+  rate calculated from the two endpoint densities;
+- particle constraints evaluated at the visible time and virtual-boundary geometry rebuilt from the actual solid pose;
+- current rigid-point velocity and the average acceleration from completed
+  DEM samples in the active interval. At startup the solver uses instantaneous
+  kinematics.
 
-The position interpolant recovers constant-acceleration DKD motion and preserves both stored positions. For interacting fluid, these interior values are a dense-output numerical approximation, not a new SPH evaluation at the observation time. At common acoustic endpoints the committed solution itself is used. Observations do not evaluate another fluid force, modify contact/bond histories, rebuild searches, change advection phase, or write device state. Their frequency therefore does not alter the actual trajectory.
+The position interpolant recovers constant-acceleration DKD motion and
+matches both stored positions. Interior output approximates the interacting
+fluid at the requested time. Observations at common endpoints use the
+committed solution. Force evaluation, interaction history, search state,
+advection phase and device storage remain independent of output frequency.
 
-On `solve()` completion the synchronized host view remains available, while the leading endpoint is retained privately for continuation. Resuming an unchanged solver restores the leading buffers and finishes the remaining DEM substeps. Configuration changes or appended particles discard that continuation and restart from the current visible state; they do not resume an old acoustic interval with incompatible inputs. A saved frame inside an interval is a common-time state, not a serialized copy of the complete hidden multirate continuation.
+When `solve()` returns, the synchronized host view remains available and the
+solver retains the leading endpoint for continuation. An unchanged solver
+resumes the remaining DEM substeps. A physical configuration change or
+appended population starts a new interval from the represented state.
 
-Consequently, pausing and resuming the same solver object preserves its numerical continuation; constructing a new solver from visible frame values does not restore the private future endpoint, held reaction history, and search phase. The latter begins a new interval from the frame time and is not a bitwise continuation guarantee. Output itself never replaces the private state by the interpolated view.
+`captureContinuationState()` exports the represented time, fluid particle
+values. Prepare a fresh solver with its fluid settings, geometry, solids
+and a matching fluid population before calling `restoreContinuationState()`.
+The solver accepts the recorded fields at elapsed time zero and rebuilds
+the search and coupling plan. The application retains its own source
+state as needed. An unchanged in-process
+resume preserves the original acoustic phase and private endpoint.
 
 ## 2. A common held-load convention
 
-Affected code: `src/interaction/virtualParticleCoupling`, virtual-particle load fields, and CUDA wall-load collection/scattering.
+Affected code: `src/interaction/sphInteraction.h`, `src/interaction/sphInteraction.cpp`, and CUDA owner-load collection and composition.
 
-All backends hold the newly evaluated world force **and world torque** throughout the following solid interval. GPU caches the world torque when the fluid load is collected, rather than recomputing it from a different rotated lever arm at each solid substep. CPU, GPU, and Hybrid therefore use the same held-load convention.
+CPU, GPU, and Hybrid hold the newly evaluated world force **and world torque** in a per-LS-body array throughout the following solid interval. The fluid reaction is summed from the virtual wall samples once per acoustic interval, using each sample's lever arm at evaluation time.
 
-Only the old hydraulic component is removed from the cached total force/torque when an interval begins. The new reaction is added before the first solid half kick. Replacing this component does not reevaluate contact/bond history, repeat gravity, or invoke external-field callbacks twice. Both pressure and the cached viscous prior force participate in the reaction delivered to the solids. No new-minus-held load increment or velocity-correction cache is retained.
+`LSBoundaryLoads` pairs two `Wrench` values per LS owner: the base load and
+the hydraulic load. Each wrench holds force and world-frame torque. Every solid force assembly clears the
+body accumulators, evaluates Contact and Bond contributions, and adds
+independent external loads through `addLSParticleExternalForceAndTorque()`.
+The solver saves that base, adds the held fluid terms and calls
+`finalizeLSParticleLoads()` for load-dependent forces and constraints.
+At an acoustic boundary, the new pressure and cached viscous reactions
+replace the fluid fields. The solver recomposes the total and calls the
+finalizer before the first solid half kick. Contact and Bond histories
+continue on the solid schedule. Gravity enters integration separately.
 
-The GPU acoustic-start snapshot is copied device-to-device. Ordinary GPU intervals do not add a complete fluid download/upload. Hybrid still transfers boundary kinematics and the wall reaction required by its CPU-owned solids; output reads the data needed for its host view on the solver stream.
+| Mode | Wall reaction reduction | Acoustic-start storage |
+| --- | --- | --- |
+| CPU | The host sums each owner's contiguous sample range. | The host copies the three start fields. |
+| GPU | Device kernels sum the sample forces and their moments about each owner. | The solver stream copies the three fields device to device. |
+| Hybrid | Host boundary kinematics are uploaded when needed. Sample forces return to the host, which reduces the owners' loads. | The solver stream copies the three fields device to device. |
+
+The owner load buffer holds the reduced torque. Each wall sample keeps
+the reaction force used to form the moment.
 
 ## 3. Complete, consistently timed wall kinematics
 
@@ -42,11 +85,11 @@ Affected code: SPHDEM `advanceCPU`, `advanceGPU`, `advanceHybrid`, and virtual-b
 
 At an acoustic boundary, prescribed-motion preparation runs before fluid evaluation. Virtual geometry is then refreshed from the current solid position and orientation. Boundary velocity and acceleration use averages accumulated over the preceding completed solid interval; startup uses instantaneous kinematics because no completed interval exists. This is an explicit, lagged boundary treatment, not a jointly implicit or exact midpoint fluid-solid solve.
 
-For finite-mass solids, new kinematic samples are taken at each solid substep's left endpoint, after the new hydraulic interval load has been installed and before the first velocity kick or force clearing. The sampled total includes contact, fluid, and external contributions. The external-force callback remains last in ordinary force assembly. Prescribed infinite-mass motion uses differences of sampled world velocities rather than force divided by mass; constant prescribed velocity must not create fictitious acceleration.
+For unconstrained finite-mass solids, new kinematic samples are taken at each solid substep's left endpoint, after the new hydraulic interval load has been installed and before the first velocity kick or force clearing. The sampled total includes contact, fluid, and external contributions. The additive external-force hook runs before the base is saved. The load finalizer runs after composition, providing the combined load to load-dependent forces and constraints. Continuously prescribed motion and infinite-mass motion use differences of sampled world velocities. Before a first velocity difference is available, a prescribed owner supplies the centripetal term from its angular velocity. This classification applies to individual LS owners and preserves their solid mass, inertia, and hydraulic reaction.
 
-## 4. Match reaction impulse through stage ordering, not correction
+## 4. Hydraulic impulse over one acoustic interval
 
-Affected code: SPHDEM `beginSPHInterval`, all three `advance...` methods, and hydraulic-load collection/scattering.
+Affected code: SPHDEM `beginSPHInterval`, the shared `advanceSPH` stage sequence, the solid KDK advance, and boundary force and torque accumulation.
 
 Let `H = N * delta_t` and let `F` be the fluid reaction collected from that leading SPH interval. Both solid velocity half kicks of every substep use that same hydraulic force:
 
@@ -56,45 +99,72 @@ solid: N * [K(delta_t/2, F), D(delta_t), K(delta_t/2, F)]
 I_solid = N * delta_t * F = H * F.
 ```
 
-The opposite linear momentum exchange is already represented in the fluid kick. The previous late-fluid arrangement instead mixed the old hydraulic force into the first solid half kicks and repaired that mismatch afterward. Its endpoint impulse time, load-difference members, and correction methods/kernels have been removed. Normal velocity integration still uses physical force; no additional velocity or angular-velocity correction is applied.
-
-This removes the identified linear reaction-impulse mismatch at common acoustic endpoints. It does not establish exact energy conservation, exact global angular-momentum conservation for arbitrary rotating bodies, global second-order accuracy, or unconditional stability for large fluid-solid added-mass ratios. Those require separate spatial/model analysis and convergence studies. Observation inside an interval is subject to the dense-output approximation described above.
+The fluid kick applies the opposite linear reaction. Solid integration
+accounts for the hydraulic impulse within its normal half kicks, including
+the corresponding torque. The equation describes the hydraulic contribution
+for unconstrained solids. Energy and angular momentum conservation,
+global accuracy and added-mass stability require separate analysis.
 
 ## 5. Retain computed-invalid-state information
 
 Affected code: host density-rate assignment, CUDA density-rate kernel, and existing state-statistics reductions.
 
-The public particle setter continues to reject invalid user input. Internal computed density rates are written to the same field used by the device path instead of silently falling back to a previous finite value. Once a computed rate is nonfinite it remains latched until initialization, so a later finite split stage or inlet constraint cannot conceal the earlier failure.
+The public particle setter continues to reject invalid user input. Internal computed density rates are written to the same field used by the device path instead of silently falling back to a previous finite value. Once a computed rate is nonfinite it remains latched until initialization, so a later finite split stage or particle constraint cannot conceal the earlier failure.
 
 The existing end-of-acoustic-step statistics also inspect density rate, pressure, and position. No full `isValid()` pass was added inside neighbor interactions. Emergency density limits remain a last-resort numerical bound, not a substitute for reporting invalid calculations.
 
 ## 6. Reuse neighbors only while their displacement allowance is valid
 
-Affected code: `src/interaction/SPHNeighborhood` and the `SPHDEM::ensureSPHNeighborhood` overloads.
+Affected code: `src/interaction/sphInteraction.h`, `src/interaction/sphInteraction.cpp`,
+the CUDA displacement reduction, and the SPH advection and acoustic stages.
 
-Reference positions are stored separately from physical particle state at each search build. Before a density or pressure stage consumes neighbors, the maximum actual fluid/boundary displacement is compared with half the search skin. Since the relative motion of any pair is bounded by twice that maximum, a stage cannot silently use a list whose original search allowance has been exhausted.
+`FluidNeighborhood` owns the CPU neighbor rows, the CUDA fluid and wall
+grids, and their build reference positions. Each advection interval builds the
+search after updating the boundary pose and applying source constraints. Its
+first density half-step uses the fresh search directly. Other acoustic starts
+check fluid positions and include the wall positions when the boundary can
+move. After each DKD half drift, only fluid positions need a displacement
+check. Wall positions stay fixed through both half drifts and have already
+met the bound when the acoustic step began.
 
-Normally the advection-step rebuild is sufficient. If rapidly changing motion exhausts the skin sooner, only the search structures are rebuilt. The physical kernel still has support `2h`; there is no extra density reset or viscous-force refresh. CPU uses a parallel reduction and GPU reduces on the supplied stream. Reference-storage capacity is included in reported device memory.
+The solver compares actual displacement to half the search skin. Keeping each
+member of a pair within half the skin bounds their relative displacement by
+the full skin. Invalid references, population changes, or an exhausted skin
+trigger a rebuild. Displacement checks still reject nonfinite coordinates.
+A search-only rebuild preserves density,
+viscous prior force and the advection phase. Physical kernel support remains
+`2h`. CPU uses a parallel reduction and CUDA reduces on the supplied stream.
+Reported device memory includes both grids and their saved reference positions.
 
-The guard adds a linear reduction before the relevant stages. It is a correctness cost, not a claimed speedup; GPU latency and workload scaling should be profiled separately from the tests below.
+## 7. Safe intervals and application-defined SPH sources
 
-## 7. Safe intervals and short-buffer source injection
+The solver caps acoustic and advection interval ratios to positive values
+representable as `int`. The cap preserves the computed stability limit.
+A relative tolerance compares the DEM time step and stability limits, including
+at very small acoustic time scales.
 
-Acoustic and advection interval ratios are capped to representable positive int values before conversion. Capping makes the chosen interval shorter, not longer than its stability limit. Oversized cylindrical jet lattices are rejected before unsafe casts or products; ordinary lattice dimensions and particle counts are unchanged. These checks occur at conversion/source setup boundaries, not in particle-pair calculations.
+`prepareSPHSources(time, plannedSteps)` lets a derived solver append particles
+and shorten the next interval to a source transition. Preserve the existing
+particle prefix. The solver checks that the count did not shrink and that
+the step count stays within the acoustic plan.
+Insertion precedes the acoustic-start snapshot. CUDA storage preserves the
+integrated prefix and initializes the new tail on the solver stream.
 
-The DEM-versus-stability-limit comparison uses relative tolerance, not an absolute tolerance in seconds. This prevents extremely small acoustic limits from being treated as equal to much larger DEM steps. Circular source counts use exact lattice row counts with rounding correction, avoiding quadratic candidate enumeration before rejecting a source that cannot fit its indexed storage.
+Host and device `applySPHParticleConstraints()` hooks evaluate constraints at
+the acoustic start, after the kick, and at the acoustic endpoint. Host
+observation applies the constraint again at the visible time in a temporary
+host view. Only the acoustic start sets `acceptedStart=true` for source
+bookkeeping. Constrained particles interact with neighbors, and the density
+stages skip their own density updates.
 
-A finite-duration `SPHJet` now seeds only a short buffer, at most `ceil(2h/spacing)+1` layers, instead of preloading its entire nominal stroke. The complete finite layer count remains `floor(speed * duration / spacing)`. New layers are appended at their scheduled inlet times, quantized to a common DEM node by clipping the acoustic plan. Their positions compensate the at-most-one-DEM-step insertion delay. Insertion happens before the acoustic-start snapshot, never during output; start and end snapshots therefore contain the same active particle set within an interval.
-
-Particle IDs remain stable and append-only. Device capacity growth preserves the old device prefix and initializes only the new tail; a stale host copy must never replace the evolving fluid. Source ownership is recorded explicitly because several jets and ordinary blocks can be interleaved. `SPHJetParticleIndices(firstIndex)` exposes the particles already created by one source. Active short-buffer particles receive prescribed velocity and reference density. Outlet release is permanent, source completion stops later replenishment, and a paused/resumed solver preserves its birth counters and emitted ownership.
-
-Source end time, public handle, and created-layer count are derived from the source value and append-only ownership, rather than copied into separate mutable fields. A single released-layer prefix marks the remaining inlet suffix; per-layer global starts follow directly from ownership. Initial layers and later births use the same initializer and axial-position expression.
-
-Nozzle clearance changes virtual-wall quadrature only. A finite cylinder spanning the upstream buffer is expanded by `spacing/2` in the radial and axial directions; virtual samples inside it receive zero volume and no SPH wall load. The mask is independent of emission completion and does not cut a downstream target wall. It does not modify an LS SDF, triangle mesh, or DEM contact boundary and is not a CAD-level hole. Moving samples regain their nominal lattice volume outside the mask. A changed mask clears its old sample loads and refreshes advection preparation, including viscous prior force. The owner-level old hydraulic load is removed before clearing those sample loads. Current-time observation changes only its temporary host mask, never device state or the actual neighbor/advection phase.
+The host and device `updateSPHBoundary()` hooks let applications change
+effective wall quadrature. Reporting a change restarts advection preparation,
+including viscous prior force. The solver then overwrites the per-owner
+hydraulic wrench with the reaction from the updated quadrature.
 
 ## 8. Optional minimum-image SPH neighbors
 
-Affected code: `math/PeriodicDomain.h`, `execution/sphSpatialGridFunctions.h`,
+Affected code: `math/PeriodicDomain.h`, `execution/sphFunctions.h`,
 CPU `interaction/sphInteraction.cpp`, CUDA `spatialGridKernel.*` and
 `sphInteractionKernel.*`, and the `SPHDEM::setSPHPeriodicDomain()` API.
 
@@ -111,14 +181,8 @@ acoustic snapshots retain continuous real coordinates. Free-surface, density,
 pressure, and viscous terms use minimum-image separations. Shared bounded cell
 queries avoid duplicate particle visits when the search skin spans an entire
 periodic direction. Wall forces return to the original LS owner with its
-physical local torque arm, not an image-length lever arm. Inlet-opening masks
-also test the applicable translated cylinder images without moving the source.
-
-This is not a generic periodic-solid solver or an inlet/outlet boundary model.
-It does not wrap, delete, recycle, or create fluid particles, and it does not
-make ordinary LS/DEM contact detection or bonds periodic. Applications requiring
-periodic solid contacts must supply that separate boundary policy. Device grids,
-copies, and interaction launchers use the caller's stream.
+physical torque arm. Applications supply their own periodic solid policy.
+Device grids, copies, and interaction launchers use the caller's stream.
 
 ## 9. Library observations versus application result storage
 
@@ -145,11 +209,9 @@ The caller must stop between completed steps on the solver's owning thread.
 Before a physical runtime edit, `prepareRuntimeMutation()` synchronizes the
 current host state. For SPH, the mutation hook accepts the represented
 common-time fluid state and discards the now-incompatible leading acoustic
-endpoint. It invalidates interval/search caches but retains inlet source
-schedules, already-created particle membership, and permanent released-layer
-prefixes. Source completion is recomputed at the retained solver time rather
-than inherited from a discarded future endpoint. There is no additional step or
-reset of the solver clock.
+endpoint. It invalidates interval and search caches while retaining the
+accepted particle population and current solver time. The application owns its
+source schedule throughout runtime edits.
 
 `resetLSParticleVelocities(indices, resetLinear, resetAngular)` changes only the
 selected velocity components; both switches default to `true`. The sphere
@@ -169,7 +231,11 @@ in order and remaps owner indices. A legal explicit spacing or smoothing-length
 change invalidates the old discretization before the next initialization.
 
 World positions and normals are refreshed from each current rigid owner pose.
-Inlet openings update the active sample volume through the existing mask policy.
+The boundary hook updates active sample volumes during initialization.
+CPU and Hybrid allocate storage for per-sample motion averages when the
+first moving-boundary sample is accumulated. Instantaneous preparation
+uses the owner state directly. Initialization releases the motion sums
+independently of the per-owner force and torque fields.
 The solver refreshes owner mappings, SPH neighborhoods, coupling references and
 current forces. Contact history is held fixed and Bond damage evolution is
 disabled during the zero-history-time force refresh. GPU/Hybrid upload the
@@ -189,17 +255,12 @@ The regression suites cover:
 
 - `SPHCPUStateTest` / `SPHStateTest`: analytic current-time positions, nested and throwing observers, output/acoustic misalignment, and continuation across advection intervals;
 - `SPHCouplingTest`: held torque under rotation, changing-load reaction impulse with a known external-force budget, first-half-kick installation, complete wall kinematics, and non-mutating observations;
-- `SPHRobustnessTest`: invalid-rate latching, approaching particles crossing cells, boundary displacement, and extreme interval/jet conversion;
-- `SPHJetTest`: bounded initial buffers, scheduled growth to exact finite counts, two-source/block ownership, preserved device prefixes, no early births during observation, permanent outlet release, non-grid births after a DEM-step change, finite virtual openings with unchanged LS grids/stable sample slots, static/moving-wall mask updates, and uninterrupted versus observed/segmented continuation;
+- `SPHRobustnessTest`: invalid-rate latching, approaching particles crossing cells, boundary displacement, and extreme interval conversion.
 
-The current CTest names are `FunDEM.SPHState.CPU`, `FunDEM.SPHCoupling`,
-`FunDEM.SPHRobustness`, and `FunDEM.SPHJet`; CUDA-enabled builds additionally
-register `FunDEM.SPHState` and `FunDEM.SPHRobustness.GPU`. Coupling and jet tests
-also exercise GPU/Hybrid branches when compiled with CUDA. See
-[`src/tests/CMakeLists.txt`](../src/tests/CMakeLists.txt) for the actual registered
-targets. Periodic backend and application integration checks belong to the
-corresponding application suites; their existence is not a claim that a run
-passed in this documentation review.
+The CTest targets include `FunDEM.SPHState.CPU`, `FunDEM.SPHCoupling` and
+`FunDEM.SPHRobustness`. CUDA-enabled builds also register `FunDEM.SPHState` and
+`FunDEM.SPHRobustness.GPU`. The coupling fixture exercises GPU and Hybrid where
+CUDA is enabled. [Core test registration](../src/tests/CMakeLists.txt)
 
 The September review verified its earlier CPU/CUDA corrections. Those historical
 results are not evidence that a later coupling change has been tested: the
@@ -212,4 +273,4 @@ impact-force, periodic-flow, or long-duration FSI convergence studies.
 
 Density reinitialization still uses `max(rho_sum, rho0)`, matching the SPHinXsys FreeSurface scalar update at [commit 5dec24e](https://github.com/Xiangyu-Hu/SPHinXsys/blob/5dec24e4731e5ad8e45cc7f7191cda19871f410f/src/shared/particle_dynamics/fluid_dynamics/density_summation.hpp#L29-L32). Older paper variants and the NearFreeStream branch are different choices, not automatic replacements.
 
-No unverified gradient-correction or particle-shifting model was enabled. The methodological references remain the [dual-criteria paper](https://arxiv.org/abs/1905.12302) and [multi-resolution FSI paper](https://arxiv.org/abs/1911.13255). Constrained jet particles still skip their own density evolution while contributing to neighbors' interactions.
+No unverified gradient-correction or particle-shifting model was enabled. The methodological references remain the [dual-criteria paper](https://arxiv.org/abs/1905.12302) and [multi-resolution FSI paper](https://arxiv.org/abs/1911.13255). Constrained particles contribute to neighbor interactions and skip their own density evolution.

@@ -1,4 +1,5 @@
 #include "interactionContainer.h"
+#include "execution/cuda/thrustTemporaryStorage.cuh"
 
 #include <thrust/device_ptr.h>
 #include <thrust/scan.h>
@@ -14,10 +15,12 @@ void interactionContainer::buildPrefixSum(neighborRangeContainer& ranges, cudaSt
     {
         return;
     }
-    thrust::inclusive_scan(thrust::cuda::par.on(stream),
+    cuda::thrustTemporaryStorage temporary;
+    thrust::inclusive_scan(thrust::cuda::par(temporary.allocator()).on(stream),
                            thrust::device_pointer_cast(ranges.device<neighborRange::countField>()),
                            thrust::device_pointer_cast(ranges.device<neighborRange::countField>() + valueCount),
                            thrust::device_pointer_cast(ranges.device<neighborRange::prefixSumField>()));
+    temporary.check();
     host_device_detail::checkCuda(cudaGetLastError(), "interaction prefix sum");
 }
 

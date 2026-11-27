@@ -83,8 +83,11 @@ supports CPU or GPU; tutorial0, tutorial2 and tutorial3 also support Hybrid.
   test.
 - **tutorial3:** a regular, initially resting SPH block slumps and spreads.
   Reversing the closed box SDF places boundary solid outside the fluid cavity.
-  Acoustic/advection intervals remain automatic integer multiples of the DEM
-  step. No column-load recorder or post-run filter is included.
+  The DEM step provides the integer clock for the automatically selected
+  acoustic intervals. Each acoustic step evaluates the fluid reaction on the
+  tank. The solid substeps hold that reaction until the next acoustic step.
+  [SPH setup and coupling](../docs/UserGuide.md#14-sphdem)
+  explains the parameters and integration order.
 
 ## Output
 

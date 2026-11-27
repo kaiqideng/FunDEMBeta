@@ -6,8 +6,8 @@ add_library(
     contactDetectionKernel.cu
     spatialGridKernel.cu
     sphInteractionKernel.cu
-    sphJetKernel.cu
     atomicKernel.cuh
+    thrustTemporaryStorage.cuh
 )
 add_library(FunDEM::cuda ALIAS FunDEM_cuda)
 
@@ -24,7 +24,6 @@ target_sources(
             contactDetectionKernel.cuh
             spatialGridKernel.cuh
             sphInteractionKernel.cuh
-            sphJetKernel.cuh
 )
 
 target_include_directories(

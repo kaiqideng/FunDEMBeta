@@ -1,12 +1,13 @@
 /**
  * @file sphFunctions.h
- * @brief Provides shared WCSPH kernels, Riemann states, and fluid-wall formulas.
+ * @brief Provides shared WCSPH interaction, boundary, and neighbor-search formulas.
  */
 #pragma once
 
 #include "math/Quaternion.h"
 
 #include <cmath>
+#include <limits>
 
 namespace fundem::execution
 {
@@ -23,6 +24,13 @@ inline constexpr Real minimumSPHDensityRatio = 0.8;                  ///< Lower 
 inline constexpr Real maximumSPHDensityRatio = 1.2;                  ///< Upper physical density-ratio diagnostic bound.
 inline constexpr Real numericalSPHDensityFloorRatio = 0.1;           ///< Emergency density floor used by integration.
 inline constexpr Real numericalSPHDensityCeilingRatio = 10.0;        ///< Emergency density ceiling used by integration.
+
+/** Checks the nominal mass against the point-mass storage contract. */
+FUNDEM_MATH_HD inline bool isUsableSPHParticleMass(Real spacing, Real referenceDensity) noexcept
+{
+    const Real mass = referenceDensity * spacing * spacing * spacing;
+    return math::isFinite(mass) && mass > math::defaultTolerance;
+}
 
 /** Regularizes density denominators with the shared numerical tolerance. */
 FUNDEM_MATH_HD inline Real nonZeroDensity(Real density) noexcept { return density > math::defaultTolerance ? density : math::defaultTolerance; }
@@ -155,37 +163,11 @@ FUNDEM_MATH_HD inline Vec3 computeViscousAcceleration(const Vec3& velocity,
 /** Evaluates the linear weakly-compressible equation of state. */
 FUNDEM_MATH_HD inline Real computePressureFromDensity(Real density, Real referenceDensity, Real soundSpeed) noexcept { return soundSpeed * soundSpeed * (density - referenceDensity); }
 
-/** Inverts the linear weakly-compressible equation of state. */
-FUNDEM_MATH_HD inline Real computeDensityFromPressure(Real pressure, Real referenceDensity, Real soundSpeed) noexcept { return referenceDensity + pressure / (soundSpeed * soundSpeed); }
-
 /** Returns the acoustic CFL limit used for pressure-relaxation substeps. */
 FUNDEM_MATH_HD inline Real calculateSPHAcousticTimeStep(Real smoothingLength, Real soundSpeed, Real maximumFluidVelocity) noexcept
 {
     const Real denominator = soundSpeed + maximumFluidVelocity;
     return smoothingLength > 0.0 && soundSpeed > 0.0 && maximumFluidVelocity >= 0.0 ? 0.6 * smoothingLength / denominator : 0.0;
-}
-
-/** Returns the advection limit from pre-reduced global smoothing and viscosity scales. */
-FUNDEM_MATH_HD inline Real calculateSPHAdvectionTimeStepFromLimits(Real minimumSmoothingLength,
-                                                                   Real minimumViscousTimeScale,
-                                                                   Real maximumFluidVelocity,
-                                                                   Real maximumFluidAcceleration,
-                                                                   Real configuredMaximumVelocity) noexcept;
-
-/** Returns the advection limit for one uniform SPH parameter set. */
-FUNDEM_MATH_HD inline Real calculateSPHAdvectionTimeStep(Real smoothingLength,
-                                                         Real referenceDensity,
-                                                         Real dynamicViscosity,
-                                                         Real maximumFluidVelocity,
-                                                         Real maximumFluidAcceleration,
-                                                         Real configuredMaximumVelocity) noexcept
-{
-    if (referenceDensity <= 0.0 || dynamicViscosity < 0.0)
-    {
-        return 0.0;
-    }
-    const Real viscousTimeScale = dynamicViscosity > 0.0 ? referenceDensity * smoothingLength * smoothingLength / dynamicViscosity : 0.0;
-    return calculateSPHAdvectionTimeStepFromLimits(smoothingLength, viscousTimeScale, maximumFluidVelocity, maximumFluidAcceleration, configuredMaximumVelocity);
 }
 
 /** Implements the velocity, acceleration, and viscous branches of the global advection limit. */
@@ -480,13 +462,6 @@ FUNDEM_MATH_HD inline void calculateVirtualParticlePositionAndNormal(Vec3& posit
     normal = math::rotateUnit(ownerOrientation, localNormal);
 }
 
-/** Converts one virtual-particle reaction force into owner force and torque. */
-FUNDEM_MATH_HD inline void calculateVirtualParticleForceAndTorque(Vec3& force, Vec3& torque, const Vec3& localPosition, const Quaternion& ownerOrientation, const Vec3& virtualParticleForce) noexcept
-{
-    force = virtualParticleForce;
-    torque = math::cross(math::rotateUnit(ownerOrientation, localPosition), virtualParticleForce);
-}
-
 /** Accumulates boundary-sample kinematics implied by one owner rigid body. */
 FUNDEM_MATH_HD inline void accumulateVirtualParticleVelocityAndAcceleration(Vec3& velocity,
                                                                             Vec3& acceleration,
@@ -513,6 +488,69 @@ FUNDEM_MATH_HD inline void accumulateVirtualParticleVelocityAndAcceleration(Vec3
         math::rotateUnit(ownerOrientation, ownerInverseInertiaTensor * math::inverseRotateUnit(ownerOrientation, ownerTorque - math::cross(ownerAngularVelocity, angularMomentum)));
     const Vec3 linearAcceleration = ownerInverseMass * ownerForce + gravity;
     acceleration += linearAcceleration + math::cross(angularAcceleration, leverArm);
+}
+
+/** Samples prescribed motion without adding a second centripetal term. */
+FUNDEM_MATH_HD inline void accumulatePrescribedSPHKinematics(math::Vec3& velocitySum,
+                                                            math::Vec3& accelerationSum,
+                                                            math::Vec3& previousVelocity,
+                                                            const math::Vec3& currentVelocity,
+                                                            math::Real timeStep) noexcept
+{
+    velocitySum += currentVelocity;
+    if (timeStep > 0.0)
+        accelerationSum += (currentVelocity - previousVelocity) / timeStep;
+    previousVelocity = currentVelocity;
+}
+
+/** Maps a visited cell back into its periodic axis, without duplicating cells. */
+FUNDEM_MATH_HD inline int SPHGridCell(int coordinate, int size, bool periodic) noexcept
+{
+    if (!periodic)
+        return coordinate;
+    const int cell = coordinate % size;
+    return cell < 0 ? cell + size : cell;
+}
+
+/** Returns a finite cell span; a wide periodic query visits the entire axis once. */
+FUNDEM_MATH_HD inline void SPHGridAxisRange(int& begin, int& end, math::Real coordinate, math::Real extent, int size, bool periodic) noexcept
+{
+    if (periodic)
+    {
+        if (2.0 * extent + 1.0 >= size)
+        {
+            begin = 0;
+            end = size - 1;
+            return;
+        }
+        if (!math::isFinite(coordinate) || extent != extent || extent < 0.0)
+        {
+            begin = end = 0;
+            return;
+        }
+        if (coordinate < 0.0 || coordinate >= size)
+        {
+            coordinate = ::fmod(coordinate, static_cast<Real>(size));
+            if (coordinate < 0.0)
+                coordinate += size;
+        }
+        Real lower = math::detail::floor(coordinate - extent);
+        Real upper = math::detail::floor(coordinate + extent);
+        if (upper >= static_cast<Real>(std::numeric_limits<int>::max()))
+        {
+            // Translate the entire wrapped range to equivalent indices before narrowing.
+            lower -= size;
+            upper -= size;
+        }
+        begin = static_cast<int>(lower);
+        end = static_cast<int>(upper);
+        if (end - begin >= size)
+            end = begin + size - 1;
+        return;
+    }
+    const math::Real lower = coordinate - extent, upper = coordinate + extent;
+    begin = lower >= size ? size - 1 : (lower > 0.0 ? static_cast<int>(math::detail::floor(lower)) : 0);
+    end = upper >= size ? size - 1 : (upper > 0.0 ? static_cast<int>(math::detail::floor(upper)) : 0);
 }
 
 } // namespace fundem::execution

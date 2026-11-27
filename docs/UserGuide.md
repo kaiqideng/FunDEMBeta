@@ -801,7 +801,13 @@ simulation.setExecutionMode(executionMode::GPU);  // CPU, GPU, or Hybrid.
 | `GPU` | GPU | GPU | GPU |
 | `Hybrid` | GPU | CPU | GPU with host-side resultant transfer |
 
-The CPU path uses a compact neighbor list built from a uniform background grid, parallelized when supported OpenMP is enabled. The GPU path queries the device grid directly. In `Hybrid`, virtual-particle forces are transferred only when SPH advances, reduced to one resultant force and torque per LSParticle, and applied on the CPU at each DEM step; the full LSParticle container is not copied to the device every DEM step.
+One neighborhood cache owns the active backend's search structures and
+the positions used to check reuse. The CPU path builds compressed fluid
+and wall neighbor lists from uniform grids and uses OpenMP when enabled.
+The GPU path queries its two device grids directly. Hybrid transfers the
+virtual-sample reaction forces at the acoustic update. The CPU sums them
+into a force and torque per LS owner and holds those loads across the
+following DEM steps.
 
 ## 8. Contact models and search
 
@@ -1144,10 +1150,18 @@ behaviour.
 
 ## 10. User-defined external force and torque
 
-Contact, bond and coupling forces are assembled before the solver extension
-hooks. Gravity is applied separately during velocity integration, so a
-particle's stored force does not include its weight. A derived solver can
-add fields without replacing the standard force assembly.
+The solver assembles Contact and Bond loads before calling the external-load
+hooks. Gravity enters velocity integration separately from the stored force.
+In `SPHDEM`, place independent additive forces and torques in
+`addLSParticleExternalForceAndTorque()`. The solver saves these terms with
+the Contact and Bond loads, combines the result with the held fluid reaction,
+and calls `finalizeLSParticleLoads()` for load-dependent damping and
+prescribed-motion projection. This finalizer also runs when a new acoustic
+interval installs its updated fluid reaction.
+
+Use the CPU finalizer for CPU and Hybrid solids, and the CUDA finalizer for
+GPU solids. The CUDA overload works on the supplied solver stream. See the
+[coupling and load order](SPH_CORRECTIONS.md#2-a-common-held-load-convention).
 
 CPU sphere example:
 
@@ -1399,7 +1413,7 @@ Available fields are:
 
 - Sphere: `orientation`, `angularVelocity`, `force`, `torque`, `inverseMass`, `inertiaTensor`, `materialIndex`, `kineticEnergy`, `gravitationalPotentialEnergy`.
 - LSParticle: `particleIndex`, `distanceToCenter`, `orientation`, `angularVelocity`, `force`, `torque`, `inertiaTensor`, `boundingRadius`, `materialIndex`, `volume`, `geometryIndex`, `surfaceNodeArea`, `kineticEnergy`, `gravitationalPotentialEnergy`.
-- SPH: `force`, `density`, `densityRate`, `freeSurface`, `kineticEnergy`, `gravitationalPotentialEnergy`.
+- SPH: `force`, `pressure`, `densityRate`, `freeSurface`, `kineticEnergy`, `gravitationalPotentialEnergy`. Velocity, mass, and density are written by default.
 - Contact: `force`, `torque`, master/slave indices, `overlap`, `area`, `effectiveMass`, `effectiveRadius`, `normalForceMagnitude`, four elastic energies, and three spring deformations.
 - Bond: `force`, `torque`, master/slave torque and indices, `equivalentLength`, four original stiffnesses, four elastic energies, global master/slave endpoint normal/tangent bases, `crossSectionArea`, strengths/friction, damage factor and onset flag, mode-I/mode-II critical energy, mode-mixity exponent, onset effective stress/separation, maximum/failure effective separation, and frozen effective fracture energy.
 
@@ -1482,7 +1496,16 @@ simulation.setSPHProperties(
 simulation.setSPHMaximumVelocity(maximumExpectedVelocity);
 ```
 
-`setSPHProperties()` must be called before adding SPH particles. It calculates the shared lattice-kernel normalization and viscous time scale. Particle mass is assigned as `referenceDensity * spacing^3`, and initial density is set to the reference density when a particle enters the solver.
+Call `setSPHProperties()` before adding SPH particles. Use a smoothing length
+from one to two particle spacings. Both the reference density and the
+resulting particle mass must be finite and exceed the corresponding solver
+tolerance. Setup computes the lattice-kernel
+normalization once. The advection stability calculation
+derives the viscous time scale from the configured smoothing length,
+reference density and dynamic viscosity. New particles receive mass
+`referenceDensity * spacing^3` and the reference density. The [SPH solver
+guide](../src/solver/README.md#sph-time-integration) describes the corresponding state and
+backends.
 
 ### 14.1 Individual particles
 
@@ -1502,37 +1525,37 @@ simulation.addSPHBlock(
     {0.0, 0.0, 0.0});
 ```
 
-### 14.3 Cylindrical jets
+### 14.3 Application-defined sources and constraints
 
-Use the `SPHJet` value type for a finite-duration inlet:
+A derived `SPHDEM` can add fluid or control selected fluid particles during
+a run. `prepareSPHSources(time, plannedSteps)` runs at the acoustic start.
+The override may append particles on the host and return a step count between
+one and `plannedSteps`. Preserve the existing particle prefix. The solver
+checks the new count, uploads any appended tail in CUDA modes, and
+invalidates affected search and advection caches before integration.
+With existing LS boundaries, seed at least one SPH particle before the first
+coupled source emits through this hook. An Event can also add its first fluid
+through the regular particle insertion interface before initializing its
+coupled state. This gives the wall sampler a fluid-lattice origin.
 
-```cpp
-SPHJet jet{
-    outletCenter,
-    jetDirection,
-    jetRadius,
-    jetSpeed,
-    jetDuration};
-const int firstJetParticle = simulation.addSPHJet(jet);
-```
+The host and device `applySPHParticleConstraints()` hooks evaluate
+constraints at the acoustic start, after the velocity kick, and at the
+acoustic endpoint. The host hook also prepares displayed particle values at
+the visible time on a temporary observation. Advance source bookkeeping
+only when the hook receives `acceptedStart=true`.
 
-The value type normalizes its direction. This is the jet-creation interface: it creates a short upstream inlet buffer and continuously appends actual particles while the finite source runs; it does not preload the whole `jetSpeed * jetDuration` column. For spacing `s` and smoothing length `h`, the total axial layer count is `floor(jetSpeed * jetDuration / s)`, while the initial buffer contains at most `ceil(2h/s)+1` layers. Each layer uses the same circularly clipped regular lattice. Later layers replenish the upstream end without recycling particles that have already left the outlet.
-
-New layers are scheduled every `s / jetSpeed` and appended only at common acoustic starts, before the interval's start snapshot. The acoustic plan is shortened to the first DEM node at or after a birth; insertion is therefore at most one DEM step late, and the new layer position compensates for the delay. No particle is born during a display/output observation. Stable global particle indices are append-only. With several jets or ordinary blocks, one source's particles can occupy several disjoint ranges:
-
-```cpp
-const std::vector<int>& emittedIndices = simulation.SPHJetParticleIndices(firstJetParticle);
-```
-
-The returned list contains that source's seeds and particles actually appended so far, not future particles. Copy it if it must remain available across further source growth. Do not infer its membership from `firstJetParticle + localIndex` after emission starts.
-
-At each SPH acoustic substep, active buffer particles receive inlet velocity, reference density, and equation-of-state pressure before optional advection preparation and again after velocity integration. They skip their own continuity-equation update while contributing to neighbors' interactions. Crossing the outlet permanently releases a particle; it is not constrained again if the fluid later carries it back into the pipe. The finite layer count prevents an extra trailing reservoir after the requested duration. Once the final jet ends, the completion fast path skips later source work. `SPHJetsCompleted()` reports completion at the solver's visible time, even while the leading internal fluid state represents a later acoustic endpoint. CPU, GPU, and Hybrid use the same source timing and preserve emitted ownership through output, pause, and continuation. GPU capacity growth preserves already integrated device particles and initializes only the new tail.
-
-Each finite source also opens its short inlet cylinder in the **SPH virtual-boundary samples only**. Samples inside the buffer, expanded radially and axially by half a particle spacing, receive zero quadrature volume. The opening covers the outlet plane but ends after the half-spacing downstream clearance, so a downstream target wall is not removed. Several sources form a union of these finite openings. Sample indices, owner mappings, level-set grids, and DEM contacts are unchanged; this is not a geometric hole or a modification of the LS signed-distance field.
-
-Openings remain after a finite source stops emitting. Moving wall samples are tested again at acoustic starts; samples leaving an opening regain their normal volume. A changed mask refreshes the neighborhood and cached viscous loads before fluid integration. CPU, GPU, and Hybrid apply the same rule. Current-time observations rebuild only the visible host mask and do not advance the physical source or coupling state.
+A derived solver can change effective virtual-wall volumes through the host
+and device `updateSPHBoundary()` hooks. Reporting a volume change triggers
+fresh advection preparation and a new hydraulic load. These extension points
+are optional. [SPH stage coordination](../src/solver/README.md#sph-stage-coordination)
 
 ### 14.4 Level-set walls
+
+A derived solver can identify individual LS owners with continuous prescribed
+motion through `prescribedLSMotionMask()`. Boundary acceleration then comes
+from the sampled trajectory on CPU, GPU, and Hybrid. A marked owner retains
+its physical mass and inertia. It uses the existing kinematic startup rule
+until a previous velocity sample is available.
 
 SPH boundaries use fixed or movable `LSParticle` owners. When fluid is available, `SPHDEM` samples each new LS owner on a uniform lattice at the configured SPH spacing, anchored by the current first fluid particle. It interpolates the level-set grid to retain solid-side samples within the two-smoothing-length boundary band. Owners added before any fluid are sampled when fluid first becomes available. Users do not add virtual particles directly.
 
@@ -1555,17 +1578,38 @@ The DEM time step is the minimum scheduling unit in `SPHDEM`:
 - It never exceeds the acoustic or advection/viscous stability limit calculated from smoothing length, sound speed, velocity scale, density, and viscosity.
 - It is never smaller than one DEM step.
 - The SPH advection step is an integer multiple of the SPH acoustic step and does not exceed its advection/viscous limit.
-- Minimum smoothing length and the shared viscous time scale are stored once; the solver does not loop over all particles merely to recover uniform parameters.
+- The solver derives the viscous time scale from the shared fluid settings.
+  Acoustic and advection limits also use the required particle-state extrema.
 
 If one DEM step is already larger than either SPH limit, initialization throws instead of silently violating the limit. The smoothing length must remain between one and two particle spacings, the configured sound speed must be at least ten times the configured velocity scale, and a level-set boundary grid must not be coarser than the SPH smoothing length. Background grids or compact neighbors normally rebuild once per SPH advection step. Actual fluid and wall displacement is checked against the search buffer; exhausting that buffer triggers an earlier search-only rebuild without resetting density or the advection phase. The physical kernel remains truncated at `2 * smoothingLength`.
 
 Current values are available through `SPHTimeStep()`, `SPHTimeStepLimit()`, `SPHAdvectionTimeStep()`, and their interval getters.
 
-SPH uses DKD (position half-step, velocity full-step, position half-step); solids use DEM KDK (velocity half-step, position/orientation full-step, velocity half-step). At a common acoustic boundary the fluid advances first over `H = N * DEM_dt`. Its pressure and viscous reaction force and world torque are installed before the first solid half kick and held through all `N` solid substeps. Other solid forces continue to update every DEM step. No endpoint impulse correction is required. Wall geometry uses the current solid pose; wall velocity/acceleration use the completed solid interval's averages, with instantaneous kinematics at startup. This explicit coupling does not guarantee exact energy conservation or unconditional fluid-solid stability.
+SPH uses DKD with two half position steps around a full velocity step. Solid
+DEM uses KDK with two half velocity steps around a full position and
+orientation update. At a common acoustic boundary the fluid advances
+first over `H = N * DEM_dt`. The solver sums pressure and viscous reactions
+into a force and a world-frame torque for each LS owner. Each of the `N`
+solid substeps uses that same fluid load in both half kicks. Contact,
+Bond and other solid forces continue to update on the DEM schedule.
+
+Wall geometry uses the current solid pose. Boundary velocity and
+acceleration use the preceding solid interval's averages, with
+instantaneous kinematics at startup. This is explicit partitioned
+coupling. Energy conservation and stability for strong fluid-solid
+coupling require separate verification.
 
 For current-time host observations between common acoustic endpoints, use `observeCurrentState(callback)` rather than reading leading integration buffers directly. Interior fluid positions use the DKD quadratic through the stored endpoint positions and velocities; velocity and density use linear interpolation, and pressure follows the equation of state. These interior values are a dense-output approximation, not an independent SPH solve at the observation time. At a common endpoint the committed fluid solution is used. Observation leaves the force evaluation schedule, device state, and solid histories unchanged.
 
-`solve()` returns current-time host data even if it stops inside an acoustic interval. An unchanged subsequent solve on the same solver object continues the same interval, while append-only model changes or configuration changes restart from the synchronized visible state. Loading only a saved visible frame into a new solver is a restart, not restoration of the private leading endpoint and multirate phase; its future trajectory is not guaranteed to be bitwise identical to uninterrupted integration. See [SPH state and coupling corrections](SPH_CORRECTIONS.md) for the full observation contract, held-load convention, and focused regression coverage.
+`solve()` returns current-time host data even when it stops inside an
+acoustic interval. Calling `solve()` again on the unchanged solver
+continues that interval. A physical runtime edit starts a new interval
+from the synchronized visible state. `captureContinuationState()`
+captures the timestamp and visible fluid fields for transfer to a fresh
+solver. `restoreContinuationState()` restores the fluid at elapsed time zero
+and rebuilds the acoustic plan. The application separately preserves any
+source schedules it owns. See [SPH state and coupling](SPH_CORRECTIONS.md) for the full
+observation, load and restart contracts.
 
 ### 14.6 Optional periodic SPH neighbor images
 
@@ -1581,9 +1625,8 @@ simulation.setSPHPeriodicDomain(domain);
 
 Each enabled length must be finite, positive and strictly larger than `4*h`,
 the diameter of the physical SPH kernel support. CPU and CUDA searches visit
-wrapped cells without duplicate neighbor contributions; physical interaction
-distances and inlet openings use the nearest translated image. Integrated
-particle positions remain continuous rather than being wrapped in place.
+wrapped cells and visit each neighbor once. Physical distances use the
+nearest image, and integrated particle positions remain continuous.
 `math::periodicDomain` also exposes checked metadata, `wrapPosition()`,
 `minimumImage()` and `imagePosition()` for frontend use.
 
@@ -1619,7 +1662,14 @@ Rigid-particle broad-phase cost depends on populated grid cells and candidate co
 
 Level-set resolution controls both memory and narrow-phase work. Refine the signed-distance grid and surface only as far as contact accuracy requires. Reuse one geometry descriptor for particles with the same shape; host LS particles intentionally retain contiguous geometry data for fast CPU access, while GPU kernels use the centralized geometry container.
 
-SPH neighbor construction normally occurs once per advection interval. Acoustic substeps reuse the current neighborhood while its actual-displacement bound is valid; unusually rapid motion can require an earlier rebuild. A very small smoothing length increases particle count; an unnecessarily large smoothing length increases neighbors per particle. Both can dominate runtime.
+At the start of each advection interval, SPH builds the neighborhood after
+applying source and boundary updates. The first density half-step uses that
+fresh search. At later acoustic starts, the solver checks fluid displacement
+and includes wall displacement if the boundary can move. Both position half
+drifts check fluid displacement only. Excessive displacement triggers an early
+rebuild. A very small smoothing length increases particle count, while an
+unnecessarily large smoothing length increases neighbors per particle. Both can
+dominate runtime.
 
 ### 15.4 Output and synchronization
 

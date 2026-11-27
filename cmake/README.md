@@ -55,7 +55,12 @@ Individual exported module targets are implementation-level building blocks. App
 4. Point the consumer at the prefix with `CMAKE_PREFIX_PATH` rather than including FunDEM source directories manually.
 5. Reinstall after adding a public header or changing exported dependencies.
 
-If `find_package(FunDEM)` succeeds but a header is missing, confirm that the header belongs to a target `FILE_SET public_headers`. Private implementation headers, such as the host-only SPH interaction engine, intentionally are not installed.
+If `find_package(FunDEM)` succeeds but a header is missing, confirm that the
+header belongs to a target `FILE_SET public_headers`. The installed
+`solver/SPHDEM.h` declares `SPHContinuationState`.
+The interaction target exports `interaction/sphInteraction.h` as an
+include dependency of the SPH solver. Include `solver/SPHDEM.h` or
+`solver/solvers.h` in a consumer to access the solver and continuation types.
 
 `solver/runtimeParticleMutation.h` is likewise a private implementation helper.
 Consumers call the public solver reset/removal methods; they must not include
@@ -64,6 +69,6 @@ that helper or depend on its compaction implementation.
 The current execution target is a compiled library because it implements the
 reusable `cpu::pointGrid` queries. Linking `FunDEM::FunDEM` supplies it
 transitively; copying headers alone is insufficient. The public file sets also
-install `math/PeriodicDomain.h` and `execution/sphSpatialGridFunctions.h`,
+install `math/PeriodicDomain.h` and `execution/sphFunctions.h`,
 which are dependencies of the SPH and CUDA interfaces. Check those installed
-headers from a separate consumer, not by accidentally including the source tree.
+headers from a separate consumer that uses only the installed prefix.

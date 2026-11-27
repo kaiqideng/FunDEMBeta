@@ -9,6 +9,8 @@
 #include "math/Matrix3.h"
 #include "math/Vector3.h"
 
+#include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -154,6 +156,34 @@ using LSGridNodeContainer = hostAoSDeviceSoA<LSGridNode, LSGridNode::DeviceLayou
 using LSSurfaceNodeContainer = hostAoSDeviceSoA<LSSurfaceNode, LSSurfaceNode::DeviceLayout>;
 using LSSurfaceTriangleContainer = hostAoSDeviceSoA<LSSurfaceTriangle, LSSurfaceTriangle::DeviceLayout>;
 
+namespace geometry_detail
+{
+/** Validates the dimensions before multiplying an int-indexed Cartesian grid. */
+inline std::size_t checkedGridNodeCount(const int3& size)
+{
+    if (size.x < 2 || size.y < 2 || size.z < 2)
+        throw std::invalid_argument("Invalid level-set grid size.");
+    constexpr auto maximum = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    std::size_t count = 1;
+    for (int extent : {size.x, size.y, size.z})
+    {
+        if (count > maximum / static_cast<std::size_t>(extent))
+            throw std::length_error("Level-set grid exceeds the supported index range.");
+        count *= static_cast<std::size_t>(extent);
+    }
+    return count;
+}
+
+/** Checks the combined index range before reserving storage or narrowing an offset. */
+inline std::size_t checkedAppendCount(std::size_t current, std::size_t additional)
+{
+    constexpr auto maximum = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (current > maximum || additional > maximum - current)
+        throw std::length_error("Combined level-set storage exceeds the supported index range.");
+    return current + additional;
+}
+} // namespace geometry_detail
+
 /**
  * Owns the four combined arrays that describe all reusable level-set geometries.
  * Geometry indices and offsets remain stable because insertion is append-only.
@@ -186,6 +216,7 @@ public:
      * @return Stable descriptor index of the appended geometry.
      * @throws std::invalid_argument for malformed input arrays.
      * @throws std::domain_error when a surface node has no positive area.
+     * @throws std::length_error when grid dimensions or combined storage exceed int-indexed capacity.
      */
     int add(const levelset::LSInfo& value)
     {
@@ -195,16 +226,25 @@ public:
         const auto& gridNodeSignedDistance = value.gridNodeSFD();
         const auto& surfaceNodePositions = value.surfaceNodePosition();
         const auto& connectivities = value.surfaceNodeConnectivity();
-        if (gridNodeSize.x < 2 || gridNodeSize.y < 2 || gridNodeSize.z < 2)
-        {
-            throw std::invalid_argument("Invalid level-set grid size.");
-        }
-
-        const int gridNodeCount = gridNodeSize.x * gridNodeSize.y * gridNodeSize.z;
-        if (!math::isFinite(gridNodeOrigin) || !math::isFinite(gridNodeSpacing) || gridNodeSpacing <= 0.0 || gridNodeCount != static_cast<int>(gridNodeSignedDistance.size()))
+        const std::size_t gridNodeCount = geometry_detail::checkedGridNodeCount(gridNodeSize);
+        if (!math::isFinite(gridNodeOrigin) || !math::isFinite(gridNodeSpacing) || gridNodeSpacing <= 0.0 || gridNodeCount != gridNodeSignedDistance.size())
         {
             throw std::invalid_argument("Invalid level-set grid definition.");
         }
+        const Real inverseSpacing = 1.0 / gridNodeSpacing;
+        if (!math::isFinite(inverseSpacing))
+        {
+            throw std::invalid_argument("Level-set grid spacing has an unsupported reciprocal.");
+        }
+
+        auto& descriptorHost = descriptors_.host();
+        auto& gridNodeHost = gridNodes_.host();
+        auto& surfaceNodeHost = surfaceNodes_.host();
+        auto& surfaceTriangleHost = surfaceTriangles_.host();
+        const auto descriptorCount = geometry_detail::checkedAppendCount(descriptorHost.size(), 1);
+        const auto gridStorageCount = geometry_detail::checkedAppendCount(gridNodeHost.size(), gridNodeSignedDistance.size());
+        const auto surfaceStorageCount = geometry_detail::checkedAppendCount(surfaceNodeHost.size(), surfaceNodePositions.size());
+        const auto triangleStorageCount = geometry_detail::checkedAppendCount(surfaceTriangleHost.size(), connectivities.size());
 
         for (Real signedDistance : gridNodeSignedDistance)
         {
@@ -235,7 +275,6 @@ public:
             }
         }
 
-        const Real inverseSpacing = 1.0 / gridNodeSpacing;
         const Real volume = value.volume();
         const Mat3& unitDensityInertiaTensor = value.unitDensityInertiaTensor();
         const Real boundingRadius = value.boundingRadius();
@@ -289,20 +328,15 @@ public:
             }
         }
 
-        auto& descriptorHost = descriptors_.host();
-        auto& gridNodeHost = gridNodes_.host();
-        auto& surfaceNodeHost = surfaceNodes_.host();
-        auto& surfaceTriangleHost = surfaceTriangles_.host();
-
         const int geometryIndex = static_cast<int>(descriptorHost.size());
         const int signedDistanceOffset = static_cast<int>(gridNodeHost.size());
         const int surfaceNodeOffset = static_cast<int>(surfaceNodeHost.size());
         const int surfaceTriangleOffset = static_cast<int>(surfaceTriangleHost.size());
 
-        descriptorHost.reserve(descriptorHost.size() + 1);
-        gridNodeHost.reserve(gridNodeHost.size() + preparedGridNodes.size());
-        surfaceNodeHost.reserve(surfaceNodeHost.size() + preparedSurfaceNodes.size());
-        surfaceTriangleHost.reserve(surfaceTriangleHost.size() + connectivities.size());
+        descriptorHost.reserve(descriptorCount);
+        gridNodeHost.reserve(gridStorageCount);
+        surfaceNodeHost.reserve(surfaceStorageCount);
+        surfaceTriangleHost.reserve(triangleStorageCount);
 
         gridNodeHost.insert(gridNodeHost.end(), preparedGridNodes.begin(), preparedGridNodes.end());
         surfaceNodeHost.insert(surfaceNodeHost.end(), preparedSurfaceNodes.begin(), preparedSurfaceNodes.end());

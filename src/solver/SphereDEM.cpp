@@ -54,6 +54,7 @@ int SphereDEM::addSphere(const particle& value)
 
     const int sphereIndex = static_cast<int>(spheres_.hostSize());
     spheres_.host().push_back(value);
+    invalidateSphereDeviceSearch();
     invalidateContinuation();
     return sphereIndex;
 }
@@ -61,6 +62,7 @@ int SphereDEM::addSphere(const particle& value)
 void SphereDEM::refreshParticleMaterial(int materialIndex) noexcept
 {
     LSDEM::refreshParticleMaterial(materialIndex);
+    invalidateSphereDeviceSearch();
     for (particle& value : spheres_.host())
     {
         if (value.materialIndex() != materialIndex)
@@ -121,6 +123,7 @@ void SphereDEM::restoreInitialSphere(int particleIndex, const rigidBodyState& va
     particle& sphere = mutableSphere(particleIndex);
     if (!sphere.restoreState(value))
         throw std::invalid_argument("The saved sphere kinematics or mass properties are invalid.");
+    invalidateSphereDeviceSearch();
     invalidateContinuation();
 }
 
@@ -203,8 +206,9 @@ void SphereDEM::validateExecutionMode(executionMode value) const
 
 void SphereDEM::executionModeChanged(executionMode value)
 {
+    LSDEM::executionModeChanged(value);
     spheres_.setUseDevice(value != executionMode::CPU);
-    mutableLSParticles().setUseDevice(value == executionMode::GPU);
+    invalidateSphereDeviceSearch();
 }
 
 void SphereDEM::initialize(cpu::mode)
@@ -241,6 +245,7 @@ std::vector<int> SphereDEM::removeSpheres(const std::vector<int>& indices)
     sphereInteractions_.remapParticles(map, map);
     sphereLSInteractions_.remapParticles(map, runtime_detail::survivorMap(LSParticles().hostSize(), {}));
     runtime_detail::compact(spheres_, map);
+    invalidateSphereDeviceSearch();
     return map;
 }
 
@@ -259,7 +264,7 @@ void SphereDEM::uploadRuntimeState(cudaStream_t stream)
     LSDEM::uploadRuntimeState(stream);
     initializeSphereDevice(stream);
     if (mode() == executionMode::Hybrid)
-        mutableLSParticleSpatialGrid().set(LSParticles(), minimumBoundary(), maximumBoundary(), stream);
+        initializeLSParticleSearchDevice(stream);
 }
 
 void SphereDEM::initialize(gpu::mode, cudaStream_t stream)
@@ -273,7 +278,7 @@ void SphereDEM::initialize(hybrid::mode, cudaStream_t stream)
 {
     initializeLSParticleDevice(stream);
     initializeSphereDevice(stream);
-    mutableLSParticleSpatialGrid().set(LSParticles(), minimumBoundary(), maximumBoundary(), stream);
+    initializeLSParticleSearchDevice(stream);
     assembleForceAndTorque(0.0, hybrid::mode{}, stream);
 }
 
@@ -441,8 +446,22 @@ void SphereDEM::initializeSphereDevice(cudaStream_t stream)
 {
     spheres_.copyHostToDeviceAsync(stream);
     sphereInteractions_.initializeDevice(spheres_, stream);
-    sphereSpatialGrid_.set(spheres_, minimumBoundary(), maximumBoundary(), stream);
+    const bool configureGrid =
+        sphereGridRequired_ || sphereGridParticleCount_ != spheres_.hostSize() || sphereGridMode_ != mode() || sphereGridMinimum_ != minimumBoundary() || sphereGridMaximum_ != maximumBoundary();
+    if (configureGrid)
+        sphereSpatialGrid_.set(spheres_, minimumBoundary(), maximumBoundary(), stream);
     sphereLSInteractions_.initializeDevice(spheres_, stream);
+    host_device_detail::synchronize(stream);
+    if (configureGrid)
+    {
+        sphereGridRequired_ = false;
+        sphereGridParticleCount_ = spheres_.hostSize();
+        sphereGridMinimum_ = minimumBoundary();
+        sphereGridMaximum_ = maximumBoundary();
+        sphereGridMode_ = mode();
+        ++mutableDeviceTransfers().sphereGridConfigurations;
+    }
+    ++mutableDeviceTransfers().sphereStateUploads;
 }
 
 void SphereDEM::calculateSphereForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_t stream)

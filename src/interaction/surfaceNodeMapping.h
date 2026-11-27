@@ -6,6 +6,8 @@
 
 #include "particle/LSParticle.h"
 
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -39,6 +41,8 @@ using surfaceNodeMappingStorage = hostAoSDeviceSoA<surfaceNodeMapping, surfaceNo
 /**
  * Append-order mapping storage generated from an LS-particle container.
  * Each mapping index is also the owner range used by LS contact detection.
+ * generate() orders records by (owner particle index, owner-local node index).
+ * Low-level edits through mutable host storage must preserve this ordering.
  */
 class surfaceNodeMappingContainer : public surfaceNodeMappingStorage
 {
@@ -95,8 +99,8 @@ public:
     /**
      * Finds the flattened mapping index for one owner-local node pair.
      * @return Mapping index, or `-1` when no mapping matches.
-     * @note This linear host lookup is used during initialization, not inner
-     * contact loops.
+     * @note Requires the (owner, local node) ordering maintained by generate().
+     * Uses logarithmic host lookup without a separately retained index.
      */
     int mappingIndex(int ownerParticleIndex, int particleSurfaceNodeIndex) const noexcept
     {
@@ -105,15 +109,19 @@ public:
             return -1;
         }
 
-        for (int index = 0; index < static_cast<int>(hostSize()); ++index)
+        const auto& mappings = host();
+        const auto found = std::lower_bound(mappings.begin(), mappings.end(), std::pair<int, int>{ownerParticleIndex, particleSurfaceNodeIndex},
+                                            [](const surfaceNodeMapping& mapping, const std::pair<int, int>& key)
+                                            {
+                                                return mapping.ownerParticleIndex_ < key.first ||
+                                                       (mapping.ownerParticleIndex_ == key.first && mapping.particleSurfaceNodeIndex_ < key.second);
+                                            });
+        if (found == mappings.end() || found->ownerParticleIndex_ != ownerParticleIndex || found->particleSurfaceNodeIndex_ != particleSurfaceNodeIndex)
         {
-            const surfaceNodeMapping& mapping = host()[index];
-            if (mapping.ownerParticleIndex_ == ownerParticleIndex && mapping.particleSurfaceNodeIndex_ == particleSurfaceNodeIndex)
-            {
-                return index;
-            }
+            return -1;
         }
-        return -1;
+        const auto index = found - mappings.begin();
+        return index <= std::numeric_limits<int>::max() ? static_cast<int>(index) : -1;
     }
 };
 

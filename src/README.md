@@ -10,9 +10,19 @@ This directory contains FunDEMBeta's eight library modules and the test suite. E
 | [`interaction/`](interaction/README.md) | Contacts, bonds, searches, SPH neighborhoods, and virtual-boundary coupling state |
 | [`material/`](material/README.md) | Unified bulk materials and symmetric contact-pair coefficients |
 | [`math/`](math/README.md) | CPU/CUDA scalar, vector, matrix, quaternion, tolerance, indexing, and optional periodic-coordinate utilities |
-| [`particle/`](particle/README.md) | Rigid, level-set, SPH, and virtual particles, inlet descriptors, and spatial grids |
+| [`particle/`](particle/README.md) | Rigid, level-set, SPH, and virtual particles, and spatial grids |
 | [`solver/`](solver/README.md) | Simulation construction, lifecycle, execution modes, time integration, and synchronization |
 | [`tests/`](tests/README.md) | CPU/CUDA regression tests and physical integration checks |
+
+## SPH implementation map
+
+| Responsibility | Source |
+| --- | --- |
+| Configure fluid, coordinate acoustic and solid steps, and capture represented-time state | [SPHDEM.h](solver/SPHDEM.h), [SPHDEM.cpp](solver/SPHDEM.cpp) |
+| Declare CPU stages, unified search caches, wall kinematics, and per-owner loads | [sphInteraction.h](interaction/sphInteraction.h) |
+| Build CPU neighbor rows and evaluate host stages and boundary loads | [sphInteraction.cpp](interaction/sphInteraction.cpp) |
+| Evaluate CUDA fluid stages and wall reactions | [sphInteractionKernel.cu](execution/cuda/sphInteractionKernel.cu) |
+| Share host/device fluid formulas | [sphFunctions.h](execution/sphFunctions.h) |
 
 ## Build and include paths
 

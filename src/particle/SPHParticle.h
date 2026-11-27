@@ -21,11 +21,6 @@ public:
     using Vec3 = math::Vec3;
 
     SPHParticle() = default;
-    ~SPHParticle() override = default;
-    SPHParticle(const SPHParticle&) = default;
-    SPHParticle& operator=(const SPHParticle&) = default;
-    SPHParticle(SPHParticle&&) noexcept = default;
-    SPHParticle& operator=(SPHParticle&&) noexcept = default;
 
     /** Creates fluid kinematics; solver initialization assigns mass and thermodynamic state. */
     SPHParticle(const Vec3& position, const Vec3& velocity = Vec3::zero()) noexcept : pointMass(position, velocity) {}
@@ -87,7 +82,7 @@ public:
         Real* pressure_{nullptr};    ///< Equation-of-state pressures.
         Real* densityRate_{nullptr}; ///< Material density rates.
         int* freeSurface_{nullptr};  ///< Nonzero for detected free-surface particles.
-        int* constrained_{nullptr};  ///< Nonzero while the particle is subject to an inlet constraint.
+        int* constrained_{nullptr};  ///< Nonzero while the particle is subject to prescribed velocity and density.
         Vec3* priorForce_{nullptr};  ///< Force retained for split time integration.
     };
 
@@ -98,7 +93,7 @@ private:
     Real pressure_{0.0};            ///< Current pressure.
     Real densityRate_{0.0};         ///< Current material density derivative.
     int freeSurface_{0};            ///< Integer free-surface flag for device storage.
-    int constrained_{0};            ///< Integer inlet-constraint flag for device storage.
+    int constrained_{0};            ///< Integer constraint flag for device storage.
     Vec3 priorForce_{Vec3::zero()}; ///< Force retained by the split integrator.
 
 public:

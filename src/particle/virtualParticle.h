@@ -21,11 +21,6 @@ public:
     using Vec3 = math::Vec3;
 
     virtualParticle() = default;
-    ~virtualParticle() override = default;
-    virtualParticle(const virtualParticle&) = default;
-    virtualParticle& operator=(const virtualParticle&) = default;
-    virtualParticle(virtualParticle&&) noexcept = default;
-    virtualParticle& operator=(virtualParticle&&) noexcept = default;
 
     /** Creates one owner-local boundary quadrature sample. */
     virtualParticle(const Vec3& localPosition, const Vec3& localNormal, Real volume, int ownerLSParticleIndex) noexcept { setLocalValues(localPosition, localNormal, volume, ownerLSParticleIndex); }
@@ -37,8 +32,6 @@ public:
     const Vec3& normal() const noexcept { return normal_; }
     const Vec3& acceleration() const noexcept { return acceleration_; }
     const Vec3& priorForce() const noexcept { return priorForce_; }
-    const Vec3& couplingTorque() const noexcept { return couplingTorque_; }
-    const Vec3& previousKinematicsVelocity() const noexcept { return previousKinematicsVelocity_; }
 
     /**
      * Assigns immutable owner-local geometry values.
@@ -75,8 +68,6 @@ public:
     }
     void setAcceleration(const Vec3& value) noexcept { acceleration_ = value; }
     void setPriorForce(const Vec3& value) noexcept { priorForce_ = value; }
-    void setCouplingTorque(const Vec3& value) noexcept { couplingTorque_ = value; }
-    void setPreviousKinematicsVelocity(const Vec3& value) noexcept { previousKinematicsVelocity_ = value; }
 
     struct localPositionField;
     struct localNormalField;
@@ -85,7 +76,6 @@ public:
     struct normalField;
     struct accelerationField;
     struct priorForceField;
-    struct couplingTorqueField;
     struct previousKinematicsVelocityField;
 
     /** Mutable device view of generated wall-sample state. */
@@ -97,7 +87,6 @@ public:
         Vec3* normal_{nullptr};              ///< Current world outward normals.
         Vec3* acceleration_{nullptr};        ///< Current wall accelerations.
         Vec3* priorForce_{nullptr};          ///< Viscous reaction retained for the advection interval.
-        Vec3* couplingTorque_{nullptr};     ///< World torque held until the next acoustic update.
         Vec3* previousKinematicsVelocity_{nullptr}; ///< Previous sampled world velocity for prescribed motion.
     };
 
@@ -109,13 +98,12 @@ private:
 
     Vec3 localPosition_{Vec3::zero()}; ///< Body-frame sample position.
     Vec3 localNormal_{Vec3::zero()};   ///< Body-frame outward unit normal.
-    Real volume_{0.0};                 ///< Effective quadrature volume; zero inside a virtual inlet opening.
+    Real volume_{0.0};                 ///< Effective quadrature volume; zero for an inactive sample.
     int ownerLSParticleIndex_{-1};     ///< Stable owner rigid-body index.
     Vec3 normal_{Vec3::zero()};        ///< Current world outward unit normal.
     Vec3 acceleration_{Vec3::zero()};  ///< Current wall-point acceleration.
     Vec3 priorForce_{Vec3::zero()};    ///< Viscous reaction retained for the advection interval.
-    Vec3 couplingTorque_{Vec3::zero()}; ///< Cached world moment at the fluid evaluation pose.
-    Vec3 previousKinematicsVelocity_{Vec3::zero()}; ///< Device prescribed-motion difference reference.
+    Vec3 previousKinematicsVelocity_{Vec3::zero()}; ///< Previous wall-sample velocity for prescribed motion.
 
 public:
     struct localPositionField {
@@ -139,16 +127,13 @@ public:
     struct priorForceField {
         inline static constexpr auto member = &virtualParticle::priorForce_;
     };
-    struct couplingTorqueField {
-        inline static constexpr auto member = &virtualParticle::couplingTorque_;
-    };
     struct previousKinematicsVelocityField {
         inline static constexpr auto member = &virtualParticle::previousKinematicsVelocity_;
     };
 
     using DeviceLayout =
-        concatDeviceLayoutsT<pointMass::DeviceLayout, deviceLayout<localPositionField, localNormalField, volumeField, ownerLSParticleIndexField, normalField, accelerationField, priorForceField,
-                                                                couplingTorqueField, previousKinematicsVelocityField>>;
+        deviceLayout<pointMass::positionField, pointMass::velocityField, pointMass::forceField, localPositionField, localNormalField, volumeField, ownerLSParticleIndexField, normalField,
+                     accelerationField, priorForceField, previousKinematicsVelocityField>;
 };
 
 using virtualParticleContainer = hostAoSDeviceSoA<virtualParticle, virtualParticle::DeviceLayout>;
@@ -160,7 +145,6 @@ inline virtualParticle::device_type deviceFields(virtualParticleContainer& parti
     result.position_ = particles.device<pointMass::positionField>();
     result.velocity_ = particles.device<pointMass::velocityField>();
     result.force_ = particles.device<pointMass::forceField>();
-    result.inverseMass_ = particles.device<pointMass::inverseMassField>();
     result.localPosition_ = particles.device<virtualParticle::localPositionField>();
     result.localNormal_ = particles.device<virtualParticle::localNormalField>();
     result.volume_ = particles.device<virtualParticle::volumeField>();
@@ -168,7 +152,6 @@ inline virtualParticle::device_type deviceFields(virtualParticleContainer& parti
     result.normal_ = particles.device<virtualParticle::normalField>();
     result.acceleration_ = particles.device<virtualParticle::accelerationField>();
     result.priorForce_ = particles.device<virtualParticle::priorForceField>();
-    result.couplingTorque_ = particles.device<virtualParticle::couplingTorqueField>();
     result.previousKinematicsVelocity_ = particles.device<virtualParticle::previousKinematicsVelocityField>();
     result.size_ = static_cast<int>(particles.deviceSize());
     return result;

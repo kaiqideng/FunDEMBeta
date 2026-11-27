@@ -13,6 +13,7 @@
 #include "particle/spatialGrid.h"
 #include "solver/solver.h"
 
+#include <cstddef>
 #include <vector>
 
 namespace fundem
@@ -22,6 +23,18 @@ namespace levelset
 {
 class LSInfo;
 }
+
+/** Successful device uploads/configuration work over this solver's lifetime. */
+struct deviceTransferStatistics {
+    std::size_t materialUploads{0};
+    std::size_t materialPairUploads{0};
+    std::size_t geometryUploads{0};
+    std::size_t LSMappingRebuilds{0};
+    std::size_t LSGridConfigurations{0};
+    std::size_t sphereGridConfigurations{0};
+    std::size_t LSStateUploads{0};
+    std::size_t sphereStateUploads{0};
+};
 
 /**
  * Base level-set DEM solver owning materials, reusable geometries, rigid
@@ -44,6 +57,7 @@ public:
     LSDEM(LSDEM&&) = delete;
     LSDEM& operator=(LSDEM&&) = delete;
 
+    const deviceTransferStatistics& deviceTransfers() const noexcept { return deviceTransfers_; }
     const materialContainer& materials() const noexcept { return materials_; }
     const materialPairContainer& materialPairs() const noexcept { return materialPairs_; }
     const LSGeometryContainer& geometries() const noexcept { return geometries_; }
@@ -154,10 +168,26 @@ protected:
 
     /** Uploads LS geometry, particle, mapping, interaction, and grid state. */
     void initializeLSParticleDevice(cudaStream_t stream);
+    /** Reuses diameter bands and index assignments until population, bounds or mode change. */
+    void initializeLSParticleSearchDevice(cudaStream_t stream);
+    /** Derived model edits that change LS radius, fixed/movable policy or geometry bindings must invalidate search configuration. */
+    void invalidateLSDeviceSearch() noexcept { LSMappingRequired_ = LSGridRequired_ = true; }
+    deviceTransferStatistics& mutableDeviceTransfers() noexcept { return deviceTransfers_; }
     /** Copies only LS force and torque fields required by hybrid assembly. */
     void copyLSParticleForceAndTorqueToHost(cudaStream_t stream);
 
 private:
+    deviceTransferStatistics deviceTransfers_;
+    bool materialUploadRequired_{true};
+    bool materialPairUploadRequired_{true};
+    bool geometryUploadRequired_{true};
+    bool LSMappingRequired_{true};
+    bool LSGridRequired_{true};
+    std::size_t LSMappedParticleCount_{0};
+    std::size_t LSGridParticleCount_{0};
+    Vec3 LSGridMinimum_{Vec3::zero()};
+    Vec3 LSGridMaximum_{Vec3::zero()};
+    executionMode LSGridMode_{executionMode::CPU};
     bool preservingInteractionHistory_{false}; ///< Suppress irreversible updates during an explicit runtime cache refresh.
     /** Returns one mutable LS particle after checked stable-index lookup. */
     LSParticle& mutableLSParticle(int particleIndex);

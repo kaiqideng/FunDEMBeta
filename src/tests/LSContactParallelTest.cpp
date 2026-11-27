@@ -1,4 +1,5 @@
 #include "data/myLSObject.h"
+#include "ContactSamplingCases.h"
 #include "execution/contactDetection.h"
 #include "execution/cpu/particleFunctions.h"
 #include "interaction/contactSearch.h"
@@ -423,6 +424,8 @@ int main(int argc, char** argv)
 {
     try
     {
+        require(fundem::test::contactSamplingDomainCases() == 0, "LS sampler boundary/domain regression failed.");
+        std::cout << "LS_SAMPLER_DOMAIN_CHECKS_PASSED host\n";
         setThreads(1);
         Fixture fewPairs;
         configureFewPairs(fewPairs);

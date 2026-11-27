@@ -37,6 +37,20 @@ template <class Operation> void requireRejected(Operation operation, const char*
     require(rejected, message);
 }
 
+template <class Operation> void requireLengthError(Operation operation, const char* message)
+{
+    bool rejected = false;
+    try
+    {
+        operation();
+    }
+    catch (const std::length_error&)
+    {
+        rejected = true;
+    }
+    require(rejected, message);
+}
+
 void requireNear(Real actual, Real expected, const char* message, Real tolerance = 1.0e-10)
 {
     require(std::isfinite(actual) && std::abs(actual - expected) <= tolerance, message);
@@ -547,6 +561,80 @@ void testGridSizeEstimation()
             "Surface bounds query modified supplied mesh data.");
 }
 
+/** Exercises integer-addressed append limits without allocating a multi-billion-node fixture. */
+void testContainerAppendValidation()
+{
+    const auto maximum = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    require(geometry_detail::checkedGridNodeCount({2, 2, 2}) == 8, "A small grid has an incorrect checked size.");
+    require(geometry_detail::checkedGridNodeCount({2, 2, std::numeric_limits<int>::max() / 4}) == 4 * (maximum / 4), "A representable grid was rejected below the int-indexed capacity.");
+    for (const int3 size : {int3{std::numeric_limits<int>::max(), std::numeric_limits<int>::max(), 2}, int3{46341, 46341, 2}, int3{2, 2, std::numeric_limits<int>::max()}})
+        requireLengthError([&] { (void)geometry_detail::checkedGridNodeCount(size); }, "An overflowing grid product was accepted.");
+    require(geometry_detail::checkedAppendCount(maximum - 3, 3) == maximum && geometry_detail::checkedAppendCount(maximum, 0) == maximum, "Checked append lowered the representable index limit.");
+    for (const auto counts : {std::pair<std::size_t, std::size_t>{maximum, 1}, {maximum - 3, 4}, {std::numeric_limits<std::size_t>::max(), 1}, {3, std::numeric_limits<std::size_t>::max()}})
+        requireLengthError([&] { (void)geometry_detail::checkedAppendCount(counts.first, counts.second); }, "An overflowing combined offset was accepted.");
+
+    levelset::Sphere accepted(0.5);
+    accepted.buildSurfaceNode(1);
+    accepted.buildLSGrid(0.125, 2, false);
+    LSGeometryContainer container;
+    require(container.add(accepted) == 0, "The accepted append fixture lost its stable descriptor index.");
+    const auto gridCount = container.hostGridNodes().size();
+    const auto surfaceCount = container.hostSurfaceNodes().size();
+    const auto triangleCount = container.hostSurfaceTriangles().size();
+    const auto acceptedSurface = container.hostSurfaceNodes();
+    const auto acceptedTriangles = container.hostSurfaceTriangles();
+    const auto unchanged = [&]
+    {
+        require(container.hostDescriptors().size() == 1 && container.hostGridNodes().size() == gridCount && container.hostSurfaceNodes().size() == surfaceCount &&
+                    container.hostSurfaceTriangles().size() == triangleCount,
+                "A rejected append changed accepted storage lengths.");
+        requireCopied(container, 0, accepted);
+        for (std::size_t index = 0; index < surfaceCount; ++index)
+            requireNear(container.hostSurfaceNodes()[index].area_, acceptedSurface[index].area_, "A rejected append changed an accepted nodal area.", 0.0);
+        for (std::size_t index = 0; index < triangleCount; ++index)
+            requireSameSize(container.hostSurfaceTriangles()[index].connectivity_, acceptedTriangles[index].connectivity_, "A rejected append changed accepted connectivity.");
+    };
+    const auto prepared = [&]
+    {
+        return levelset::LSInfo::fromPreparedData(accepted.gridNodeOrigin(),
+                                                  accepted.gridNodeSpacing(),
+                                                  accepted.gridNodeSize3D(),
+                                                  accepted.gridNodeSFD(),
+                                                  accepted.surfaceNodePosition(),
+                                                  accepted.surfaceNodeConnectivity(),
+                                                  accepted.boundingRadius(),
+                                                  accepted.volume(),
+                                                  accepted.unitDensityInertiaTensor());
+    };
+    // Corrupt only this owned test input, exercising append independently of the geometry builder's validation.
+    auto overflowing = prepared();
+    const_cast<int3&>(overflowing->gridNodeSize3D()) = {std::numeric_limits<int>::max(), std::numeric_limits<int>::max(), 2};
+    requireLengthError([&] { (void)container.add(*overflowing); }, "Malformed append did not reject an unsupported grid before integer multiplication.");
+    unchanged();
+    auto incomplete = prepared();
+    const_cast<std::vector<Real>&>(incomplete->gridNodeSFD()).pop_back();
+    requireRejected([&] { (void)container.add(*incomplete); }, "Malformed append accepted a mismatched signed-distance array.");
+    unchanged();
+    requireRejected(
+        [&]
+        {
+            (void)levelset::LSInfo::fromPreparedData(accepted.gridNodeOrigin(),
+                                                     std::numeric_limits<Real>::denorm_min(),
+                                                     accepted.gridNodeSize3D(),
+                                                     accepted.gridNodeSFD(),
+                                                     accepted.surfaceNodePosition(),
+                                                     accepted.surfaceNodeConnectivity(),
+                                                     accepted.boundingRadius(),
+                                                     accepted.volume(),
+                                                     accepted.unitDensityInertiaTensor());
+        },
+        "Prepared input accepted a spacing whose reciprocal overflows.");
+    unchanged();
+    require(container.add(accepted) == 1, "Rejected input consumed a stable geometry index.");
+    requireCopied(container, 0, accepted);
+    requireCopied(container, 1, accepted);
+}
+
 void testPreparedGeometryBounds()
 {
     auto corrected = translatedBox({4.0, -3.0, 2.0});
@@ -569,6 +657,7 @@ int main()
         testUnavailableMeshBounds();
         testPreparedGeometryBounds();
         testGridSizeEstimation();
+        testContainerAppendValidation();
         std::cout << "LS geometry ownership and lifecycle tests passed.\n";
         return 0;
     }

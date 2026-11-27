@@ -55,6 +55,8 @@ protected:
     void uploadRuntimeState(cudaStream_t stream) override;
     /** Mutable sphere storage for derived frontends implementing prescribed kinematics. */
     particleContainer& mutableSpheres() noexcept { return spheres_; }
+    /** Derived edits to sphere radii or fixed/movable policy must invalidate diameter-band and index assignments. */
+    void invalidateSphereDeviceSearch() noexcept { sphereGridRequired_ = true; }
     /** Mutable sphere interaction storage for derived frontends restoring a saved host state. */
     interactionContainer& mutableSphereInteractions() noexcept { return sphereInteractions_; }
     /** Mutable sphere-LS interaction storage for derived frontends restoring a saved host state. */
@@ -102,6 +104,11 @@ protected:
     virtual void addSphereLevelSetContactForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_t stream);
 
 private:
+    bool sphereGridRequired_{true};
+    std::size_t sphereGridParticleCount_{0};
+    Vec3 sphereGridMinimum_{Vec3::zero()};
+    Vec3 sphereGridMaximum_{Vec3::zero()};
+    executionMode sphereGridMode_{executionMode::CPU};
     /** Returns one mutable sphere after checked stable-index lookup. */
     particle& mutableSphere(int particleIndex);
     /** Assembles all sphere/LS forces in CPU mode. */

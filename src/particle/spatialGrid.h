@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -236,27 +237,64 @@ public:
             throw std::invalid_argument("Invalid uniform spatial-grid configuration.");
         }
 
+        const auto particleCount = particles.hostSize();
+        constexpr int maximumIndex = std::numeric_limits<int>::max();
+        if (particleCount > static_cast<std::size_t>(maximumIndex))
+            throw std::length_error("Uniform spatial-grid particle count exceeds the supported index range.");
+
+        int dimensions[3]{1, 1, 1};
+        Vec3 inverseCellSize;
+        int cellCount = 1;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            if (maximumBoundary[axis] <= minimumBoundary[axis])
+                maximumBoundary[axis] = minimumBoundary[axis] + cellSize;
+            const Real extent = maximumBoundary[axis] - minimumBoundary[axis];
+            if (!math::isFinite(extent) || extent <= 0.0)
+                throw std::invalid_argument("Invalid uniform spatial-grid extent.");
+
+            if (particleCount != 0 && extent > cellSize)
+            {
+                const Real dimension = extent / cellSize;
+                if (dimension >= Real(maximumIndex) + 1.0)
+                    throw std::length_error("Uniform spatial-grid dimension exceeds the supported index range.");
+                dimensions[axis] = static_cast<int>(dimension);
+            }
+            if (dimensions[axis] > maximumIndex / cellCount)
+                throw std::length_error("Uniform spatial-grid cell count exceeds the supported index range.");
+            cellCount *= dimensions[axis];
+            inverseCellSize[axis] = Real(dimensions[axis]) / extent;
+        }
+        if (!math::isFinite(inverseCellSize))
+            throw std::invalid_argument("Invalid uniform spatial-grid cell size.");
+
         denseCells_ = true;
         levels_ = {};
         levelCount_ = 1;
-        levels_[0].maximumDiameter_ = cellSize;
-        setBoundary(minimumBoundary, maximumBoundary, cellSize);
+        minimumBoundary_ = minimumBoundary;
+        maximumBoundary_ = maximumBoundary;
+        auto& level = levels_[0];
+        level.maximumDiameter_ = cellSize;
+        level.size_ = make_int3(dimensions[0], dimensions[1], dimensions[2]);
+        level.inverseCellSize_ = inverseCellSize;
+        level.particleEnd_ = static_cast<int>(particleCount);
+        level.occupiedCellEnd_ = cellCount;
 
-        particles_.host().clear();
-        particles_.host().reserve(particles.hostSize());
-        levels_[0].particleBegin_ = 0;
-        levels_[0].occupiedCellBegin_ = 0;
-        for (int particleIndex = 0; particleIndex < static_cast<int>(particles.hostSize()); ++particleIndex)
+        auto& particleEntries = particles_.host();
+        particleEntries.clear();
+        particleEntries.reserve(particleCount);
+        for (int particleIndex = 0; particleIndex < level.particleEnd_; ++particleIndex)
+            particleEntries.emplace_back(particleIndex);
+
+        // A dense query still reads one cell when this population is empty.
+        if (particleCount == 0)
         {
-            particles_.host().emplace_back(particleIndex);
+            if (cells_.deviceCapacity() > 1)
+                cells_.resetDevice();
+            particles_.resetDevice();
         }
-        levels_[0].particleEnd_ = static_cast<int>(particles_.hostSize());
-        setLevelGridValues();
-
-        const int3 size = levels_[0].size_;
-        levels_[0].occupiedCellEnd_ = size.x * size.y * size.z;
         cells_.host().clear();
-        cells_.resizeDevice(static_cast<std::size_t>(levels_[0].occupiedCellEnd_));
+        cells_.resizeDevice(static_cast<std::size_t>(cellCount));
         particles_.copyHostToDeviceAsync(stream);
     }
 

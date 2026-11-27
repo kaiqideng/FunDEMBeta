@@ -38,6 +38,7 @@ int LSDEM::appendMaterial(const material& value)
     materials_.host().reserve(materialIndex + 1);
     materialPairs_.resizeForMaterials(materialIndex + 1);
     materials_.host().push_back(newMaterial);
+    materialUploadRequired_ = materialPairUploadRequired_ = true;
     invalidateContinuation();
     return materialIndex;
 }
@@ -55,6 +56,8 @@ void LSDEM::setMaterial(int materialIndex, const material& value)
         return;
     current = replacement;
     refreshParticleMaterial(materialIndex);
+    materialUploadRequired_ = true;
+    invalidateLSDeviceSearch();
     invalidateContinuation();
 }
 
@@ -76,6 +79,7 @@ void LSDEM::setMaterialPair(const materialPair& value)
     if (initialized())
         throw std::logic_error("Material pairs cannot be changed while the solver is initialized.");
     materialPairs_.at(value.masterMaterialIndex(), value.slaveMaterialIndex()) = value;
+    materialPairUploadRequired_ = true;
     invalidateContinuation();
 }
 
@@ -112,6 +116,8 @@ int LSDEM::addGeometry(const levelset::LSInfo& value)
     }
 
     const int geometryIndex = geometries_.add(value);
+    geometryUploadRequired_ = true;
+    invalidateLSDeviceSearch();
     invalidateContinuation();
     return geometryIndex;
 }
@@ -133,6 +139,7 @@ int LSDEM::addLSParticle(const LSParticle& value)
 
     const int particleIndex = static_cast<int>(LSParticles_.hostSize());
     LSParticles_.host().push_back(value);
+    invalidateLSDeviceSearch();
     invalidateContinuation();
     return particleIndex;
 }
@@ -157,6 +164,7 @@ void LSDEM::restoreInitialLSParticle(int particleIndex, const rigidBodyState& va
     LSParticle& particle = mutableLSParticle(particleIndex);
     if (!particle.restoreState(value))
         throw std::invalid_argument("The saved LS particle kinematics or mass properties are invalid.");
+    invalidateLSDeviceSearch();
     invalidateContinuation();
 }
 
@@ -315,7 +323,11 @@ void LSDEM::validateExecutionMode(executionMode value) const
     throw std::invalid_argument("Invalid execution mode.");
 }
 
-void LSDEM::executionModeChanged(executionMode value) { LSParticles_.setUseDevice(value == executionMode::GPU); }
+void LSDEM::executionModeChanged(executionMode value)
+{
+    LSParticles_.setUseDevice(value == executionMode::GPU);
+    invalidateLSDeviceSearch();
+}
 
 void LSDEM::initialize(cpu::mode)
 {
@@ -350,6 +362,7 @@ std::vector<int> LSDEM::removeLSParticles(const std::vector<int>& indices)
     prepareRuntimeMutation();
     LSParticleInteractions_.remapParticles(map, map);
     runtime_detail::compact(LSParticles_, map);
+    invalidateLSDeviceSearch();
     return map;
 }
 
@@ -453,15 +466,49 @@ double LSDEM::systemDeviceMemoryGB() const noexcept
 void LSDEM::initializeLSParticleDevice(cudaStream_t stream)
 {
     validateContactMaterials();
-    materials_.copyHostToDeviceAsync(stream);
-    materialPairs_.copyHostToDeviceAsync(stream);
-    geometries_.copyHostToDeviceAsync(stream);
+    if (materialUploadRequired_)
+        materials_.copyHostToDeviceAsync(stream);
+    if (materialPairUploadRequired_)
+        materialPairs_.copyHostToDeviceAsync(stream);
+    if (geometryUploadRequired_)
+        geometries_.copyHostToDeviceAsync(stream);
     LSParticles_.copyHostToDeviceAsync(stream);
+    const bool rebuildMapping = LSParticles_.usesDevice() && (LSMappingRequired_ || LSMappedParticleCount_ != LSParticles_.hostSize());
     if (LSParticles_.usesDevice())
     {
-        LSParticleInteractions_.initializeDevice(LSParticles_, geometries_, stream);
-        LSParticleSpatialGrid_.set(LSParticles_, minimumBoundary(), maximumBoundary(), stream);
+        if (rebuildMapping)
+            LSParticleInteractions_.initializeDevice(LSParticles_, geometries_, stream);
+        else
+            LSParticleInteractions_.refreshLevelSetDevice(LSParticles_, stream);
+        initializeLSParticleSearchDevice(stream);
     }
+    // Keep pending static uploads dirty until asynchronous copies have completed.
+    host_device_detail::synchronize(stream);
+    if (rebuildMapping)
+    {
+        LSMappingRequired_ = false;
+        LSMappedParticleCount_ = LSParticles_.hostSize();
+        ++deviceTransfers_.LSMappingRebuilds;
+    }
+    deviceTransfers_.materialUploads += materialUploadRequired_;
+    deviceTransfers_.materialPairUploads += materialPairUploadRequired_;
+    deviceTransfers_.geometryUploads += geometryUploadRequired_;
+    ++deviceTransfers_.LSStateUploads;
+    materialUploadRequired_ = materialPairUploadRequired_ = geometryUploadRequired_ = false;
+}
+
+void LSDEM::initializeLSParticleSearchDevice(cudaStream_t stream)
+{
+    if (!LSGridRequired_ && LSGridParticleCount_ == LSParticles_.hostSize() && LSGridMode_ == mode() && LSGridMinimum_ == minimumBoundary() && LSGridMaximum_ == maximumBoundary())
+        return;
+    LSParticleSpatialGrid_.set(LSParticles_, minimumBoundary(), maximumBoundary(), stream);
+    host_device_detail::synchronize(stream);
+    LSGridRequired_ = false;
+    LSGridParticleCount_ = LSParticles_.hostSize();
+    LSGridMinimum_ = minimumBoundary();
+    LSGridMaximum_ = maximumBoundary();
+    LSGridMode_ = mode();
+    ++deviceTransfers_.LSGridConfigurations;
 }
 
 void LSDEM::calculateLSParticleForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_t stream)
@@ -497,6 +544,7 @@ void LSDEM::copySystemDeviceToHost(cudaStream_t stream)
 #else
 
 void LSDEM::initializeLSParticleDevice(cudaStream_t) { throw std::runtime_error("The GPU backend is unavailable in this FunDEM build."); }
+void LSDEM::initializeLSParticleSearchDevice(cudaStream_t) { throw std::runtime_error("The GPU backend is unavailable in this FunDEM build."); }
 void LSDEM::calculateLSParticleForceAndTorque(Real, gpu::mode, cudaStream_t) {}
 void LSDEM::addLSParticleContactForceAndTorque(Real, gpu::mode, cudaStream_t) { throw std::runtime_error("The GPU backend is unavailable in this FunDEM build."); }
 void LSDEM::copyLSParticleForceAndTorqueToHost(cudaStream_t) {}

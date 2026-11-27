@@ -121,7 +121,9 @@ public:
         : spatialGrid_(spatialGrid), position_(position), queryRadius_(queryRadius), nextLevel_(firstLevel)
     {}
 
-    __device__ bool next(int& particleIndex, int& levelIndex) noexcept
+    // Preserve the call boundary: the sm_120 regression exposed an incorrectly
+    // uniformized per-thread write counter when this traversal was inlined.
+    __device__ __noinline__ bool next(int& particleIndex, int& levelIndex) noexcept
     {
         for (;;)
         {
@@ -327,8 +329,8 @@ __global__ void countSphereContactsKernel(neighborRange::device_type ranges, par
     const int firstLevel = spatialGridLevelIndex(2.0 * masterRadius, spatialGrid);
     spatialGridSearch search(spatialGrid, spheres.position_[masterIndex], masterRadius, firstLevel);
     int contactCount = 0;
-    int slaveIndex;
-    int slaveLevel;
+    int slaveIndex = -1;
+    int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
         if (slaveLevel == firstLevel && masterIndex >= slaveIndex)
@@ -367,8 +369,8 @@ __global__ void writeSphereContactsKernel(contactOutputDeviceView contacts,
     spatialGridSearch search(spatialGrid, spheres.position_[masterIndex], masterRadius, firstLevel);
     const int writeOffset = rangeBegin(ranges.prefixSum_, masterIndex);
     int localContactIndex = 0;
-    int slaveIndex;
-    int slaveLevel;
+    int slaveIndex = -1;
+    int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
         if (slaveLevel == firstLevel && masterIndex >= slaveIndex)
@@ -423,8 +425,8 @@ __global__ void countSphereLevelSetContactsKernel(neighborRange::device_type ran
     const math::Real masterRadius = masterSpheres.radius_[masterIndex];
     spatialGridSearch search(slaveSpatialGrid, masterSpheres.position_[masterIndex], masterRadius, 0);
     int contactCount = 0;
-    int slaveIndex;
-    int slaveLevel;
+    int slaveIndex = -1;
+    int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
         math::Real overlap;
@@ -453,8 +455,8 @@ __global__ void writeSphereLevelSetContactsKernel(contactOutputDeviceView contac
     spatialGridSearch search(slaveSpatialGrid, masterSpheres.position_[masterIndex], masterRadius, 0);
     const int writeOffset = rangeBegin(ranges.prefixSum_, masterIndex);
     int localContactIndex = 0;
-    int slaveIndex;
-    int slaveLevel;
+    int slaveIndex = -1;
+    int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
         math::Real overlap;
@@ -503,8 +505,8 @@ __global__ void countLevelSetNeighborsKernel(neighborRange::device_type ranges, 
     const int firstLevel = spatialGridLevelIndex(2.0 * masterRadius, spatialGrid);
     spatialGridSearch search(spatialGrid, particles.body_.position_[masterIndex], masterRadius, firstLevel);
     int neighborCount = 0;
-    int slaveIndex;
-    int slaveLevel;
+    int slaveIndex = -1;
+    int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
         const math::Real slaveRadius = particles.body_.radius_[slaveIndex];
@@ -539,8 +541,8 @@ __global__ void writeLevelSetNeighborsKernel(neighborRange::device_type ranges,
     spatialGridSearch search(spatialGrid, particles.body_.position_[masterIndex], masterRadius, firstLevel);
     const int writeOffset = rangeBegin(ranges.prefixSum_, masterIndex);
     int localNeighborIndex = 0;
-    int slaveIndex;
-    int slaveLevel;
+    int slaveIndex = -1;
+    int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
         const math::Real slaveRadius = particles.body_.radius_[slaveIndex];

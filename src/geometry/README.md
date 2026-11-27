@@ -17,7 +17,8 @@
 - `LSInfo::buildLSGrid(..., isFixed=false)` integrates volume, centroid, and unit-density inertia, shifts both the grid origin and surface nodes into the centroid frame, and caches the resulting bounding radius and mass properties.
 - `LSInfo::buildLSGrid(..., isFixed=true)` preserves the input local frame and stores zero volume and inertia; an `LSParticle` using this geometry has infinite mass.
 - Without an explicit `isFixed` argument, particle shapes default to movable geometry and wall types default to fixed geometry, including through `LSInfo&`. `BoxParticle` defaults to movable despite inheriting from `BoxWall`; passing `false` explicitly allows movable wall geometry.
-- `add(const levelset::LSInfo&)` validates and copies the built geometry and its cached metadata, then computes nodal areas. It does not integrate mass properties or shift coordinates.
+- `add(const levelset::LSInfo&)` validates and copies the built geometry and its cached metadata, then computes nodal areas in the accepted local frame.
+- Grid products and combined descriptor, SDF-node, surface-node and triangle counts are checked against the existing `int` index range before multiplication, offset conversion or reserve. Grid spacing also requires a finite reciprocal. Rejection preserves the accepted arrays and stable geometry indices.
 - With triangles, one third of each triangle area is accumulated into each of its three nodes.
 - Without triangles, the bounding-sphere area is distributed uniformly as a fallback nodal area.
 - Device geometry is read-only; host geometry changes require another host-to-device copy.

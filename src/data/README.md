@@ -37,7 +37,7 @@ insertion checks provide the additional cross-container validation.
 1. Add the real member to the host class.
 2. Add a unique field-tag type.
 3. Add `deviceField<tag, &Class::member>` to `DeviceLayout`.
-4. If kernels need grouped access, create a lightweight device view in the corresponding `.cuh` file.
+4. If kernels need grouped access, define a lightweight device view with the owning type or CUDA interface.
 5. Add a host→device→host round-trip test, including the host size after device-side modification.
 
 ## Container Architecture
@@ -56,14 +56,16 @@ device storage = one allocation per field + active deviceSize
 
 | Operation | Host size | Device size | Capacity behavior |
 | --- | --- | --- | --- |
-| `resizeDevice(n)` | unchanged | becomes `n` | grows field allocations when required |
+| `resizeDevice(n)` | unchanged | becomes `n` | growth can discard existing device values |
 | `copyHostToDevice*()` | unchanged | becomes `hostSize()` | resizes device storage automatically |
 | `appendHostToDevice(stream)` | unchanged | becomes `hostSize()` | geometrically grows capacity while preserving existing Device values |
 | `copyDeviceToHost*()` | becomes `deviceSize()` | unchanged | resizes the host vector automatically |
 | Single-field copy | unchanged | unchanged | requires equal active lengths |
-| `resetDevice()` | unchanged | zero | releases or resets device storage according to the container implementation |
+| `resetDevice()` | unchanged | zero | releases all device field allocations |
 
-Asynchronous copies enqueue work on the supplied stream. The host buffer must remain valid until the stream is synchronized. Compound containers coordinate their member copies and synchronize only at an explicit public synchronous boundary.
+Asynchronous copies enqueue work on the supplied stream. The host buffer must remain valid until the stream is synchronized. Compound containers coordinate their member copies and synchronize at the public synchronous boundary.
+
+Use field copies for data with split host/device ownership. Hybrid SPH observations download the wall reaction, viscous prior force, and effective volume. Wall kinematics and the previous sample velocity remain authoritative on the host.
 
 The append operation is deliberately synchronous: it fences only the supplied stream before returning, so repeated emission batches may immediately grow or modify the Host vector without invalidating an in-flight transfer. Existing device work must use that stream (or be ordered before it); concurrent access from another stream is not supported during append. An empty suffix does nothing, and a Host vector shorter than the active Device prefix is rejected. Ordinary `resizeDevice()` retains its existing discard-on-growth semantics; use the explicit append operation for newly emitted particles rather than uploading stale Host copies over evolving Device state.
 

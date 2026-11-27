@@ -114,13 +114,17 @@ FUNDEM_MATH_HD inline bool sampleLevelSetContact(Real& overlap,
     localGradient = Vec3::zero();
 
     const Vec3 levelSetGridPosition = gridNodeInverseSpacing * (queryLocalPosition - gridNodeOrigin);
-    const int x0 = static_cast<int>(math::detail::floor(levelSetGridPosition.x));
-    const int y0 = static_cast<int>(math::detail::floor(levelSetGridPosition.y));
-    const int z0 = static_cast<int>(math::detail::floor(levelSetGridPosition.z));
-    if (x0 < 0 || y0 < 0 || z0 < 0 || x0 >= gridNodeSize.x - 1 || y0 >= gridNodeSize.y - 1 || z0 >= gridNodeSize.z - 1)
+    // Validate in floating point before conversion: nonfinite or extreme
+    // queries must never reach an out-of-range floating-to-integer cast.
+    if (!(levelSetGridPosition.x >= 0.0 && levelSetGridPosition.x < Real(gridNodeSize.x) - 1.0 &&
+          levelSetGridPosition.y >= 0.0 && levelSetGridPosition.y < Real(gridNodeSize.y) - 1.0 &&
+          levelSetGridPosition.z >= 0.0 && levelSetGridPosition.z < Real(gridNodeSize.z) - 1.0))
     {
         return false;
     }
+    const int x0 = static_cast<int>(math::detail::floor(levelSetGridPosition.x));
+    const int y0 = static_cast<int>(math::detail::floor(levelSetGridPosition.y));
+    const int z0 = static_cast<int>(math::detail::floor(levelSetGridPosition.z));
 
     const int x1 = x0 + 1;
     const int y1 = y0 + 1;

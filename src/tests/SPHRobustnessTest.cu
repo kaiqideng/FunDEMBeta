@@ -1,13 +1,13 @@
 #include "execution/cuda/sphInteractionKernel.cuh"
 #include "execution/cuda/spatialGridKernel.cuh"
 #include "solver/SPHDEM.h"
-#include "interaction/SPHNeighborhood.h"
 #include "interaction/sphInteraction.h"
 
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace
 {
@@ -27,6 +27,99 @@ void requireNear(const Vec3& value, const Vec3& expected, const char* message)
         throw std::runtime_error(message);
 }
 
+void testDenseDeviceGridBounds()
+{
+    const SPHParticleContainer emptyFluid;
+    const virtualParticleContainer emptyWalls;
+    spatialGridContainer fluidGrid;
+    spatialGridContainer wallGrid;
+    const Vec3 minimum{-0.3, -0.3, -0.3};
+    const Vec3 maximum{0.3, 0.3, 0.3};
+    constexpr Real supportRadius = 0.06;
+    const Vec3 largeBoundary{1.0e9, 1.0e9, 1.0e9};
+
+    fluidGrid.setUniform(emptyFluid, supportRadius, minimum, largeBoundary);
+    wallGrid.setUniform(emptyWalls, supportRadius, minimum, largeBoundary);
+    cuda::launchBuildSPHSpatialGrid(fluidGrid, emptyFluid);
+    cuda::launchBuildVirtualParticleSpatialGrid(wallGrid, emptyWalls);
+    const double sentinelMemory = 3.0 * sizeof(int) / (1024.0 * 1024.0 * 1024.0);
+    require(fluidGrid.cellCount() == 1 && wallGrid.cellCount() == 1 &&
+            fluidGrid.deviceMemoryGB() == sentinelMemory && wallGrid.deviceMemoryGB() == sentinelMemory,
+            "Empty fluid and wall grids must allocate only one sentinel cell.");
+
+    SPHParticleContainer particles;
+    particles.setUseDevice(true);
+    particles.host().emplace_back(Vec3{1.0e12, 0.0, 0.0});
+    particles.host().emplace_back(Vec3{1.0e12 + 0.01, 0.0, 0.0});
+    for (auto& particle : particles.host())
+    {
+        particle.setMass(1.0);
+        particle.setDensity(1000.0);
+        particle.setPressure(100.0);
+    }
+
+    const auto rejectGrid = [&](Real cellSize, const Vec3& upper)
+    {
+        bool rejected = false;
+        try
+        {
+            fluidGrid.setUniform(particles, cellSize, Vec3::zero(), upper);
+        }
+        catch (const std::length_error&)
+        {
+            rejected = true;
+        }
+        require(rejected, "An oversized dense spatial grid must be rejected before allocation.");
+        require(fluidGrid.cellCount() == 1 && fluidGrid.deviceMemoryGB() == sentinelMemory,
+                "Rejecting invalid dimensions must retain the previous grid.");
+    };
+    rejectGrid(1.0 / 2048.0, {1.0, 1.0, 1.0});
+    rejectGrid(0.1, largeBoundary);
+
+    particles.copyHostToDeviceAsync();
+    fluidGrid.setUniform(particles, supportRadius, minimum, maximum);
+    cuda::launchBuildSPHSpatialGrid(fluidGrid, particles);
+    const FluidInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, Vec3::zero()};
+    virtualParticleContainer noWalls;
+    cuda::launchUpdateSPHPressureForceAndBoundaryForce(particles, noWalls, fluidGrid.device(), wallGrid.device(), parameters, supportRadius);
+    particles.copyDeviceToHost();
+    require(math::norm(particles.host()[0].force()) > 1.0e-6, "A far positive particle pair must be found in the upper grid cell.");
+    requireNear(particles.host()[0].force() + particles.host()[1].force(), Vec3::zero(), "Clamping dense coordinates must preserve opposite pair forces.");
+
+    const auto requireInvalidPosition = [](const auto& build, const char* message)
+    {
+        bool rejected = false;
+        try
+        {
+            build();
+        }
+        catch (const std::runtime_error& error)
+        {
+            rejected = std::string_view(error.what()) == "Non-finite SPH position while building the neighborhood.";
+        }
+        require(rejected, message);
+    };
+    particles.host().back().setPosition({std::numeric_limits<Real>::quiet_NaN(), 0.0, 0.0});
+    particles.copyHostFieldToDeviceAsync<pointMass::positionField>();
+    requireInvalidPosition([&] { cuda::launchBuildSPHSpatialGrid(fluidGrid, particles); },
+                           "A fresh CUDA fluid grid must reject an invalid position.");
+
+    virtualParticleContainer walls;
+    walls.setUseDevice(true);
+    walls.host().emplace_back(Vec3::zero(), Vec3::unitX(), 1.0, 0);
+    walls.host().emplace_back(Vec3::unitZ(), Vec3::unitX(), 1.0, 0);
+    walls.host().back().setPosition({0.0, std::numeric_limits<Real>::infinity(), 0.0});
+    walls.copyHostToDeviceAsync();
+    wallGrid.setUniform(walls, supportRadius, minimum, maximum);
+    requireInvalidPosition([&] { cuda::launchBuildVirtualParticleSpatialGrid(wallGrid, walls, {}, nullptr); },
+                           "A fresh CUDA wall grid must reject an invalid position.");
+
+    fluidGrid.setUniform(emptyFluid, supportRadius, minimum, largeBoundary);
+    cuda::launchBuildSPHSpatialGrid(fluidGrid, emptyFluid);
+    host_device_detail::synchronize(nullptr);
+    require(fluidGrid.cellCount() == 1 && fluidGrid.deviceMemoryGB() == sentinelMemory, "An empty uniform grid must release its previous allocation.");
+}
+
 void testDeviceDisplacement()
 {
     SPHParticleContainer particles;
@@ -38,7 +131,7 @@ void testDeviceDisplacement()
     boundaries.host().emplace_back(Vec3::zero(), Vec3::unitX(), 1.0, 0);
     particles.copyHostToDeviceAsync();
     boundaries.copyHostToDeviceAsync();
-    SPHNeighborhood reference;
+    FluidNeighborhood reference;
     reference.captureDevice(particles, boundaries, nullptr);
     const auto expired = [&] { return reference.exceedsSkin(cuda::maximumSPHNeighborDisplacementSquared(particles, boundaries, reference.positions(), nullptr), 0.02); };
     require(!expired(), "An unchanged device neighborhood must remain valid");
@@ -52,8 +145,25 @@ void testDeviceDisplacement()
     boundaries.host()[0].setPosition({0.011, 0.0, 0.0});
     boundaries.copyHostFieldToDeviceAsync<pointMass::positionField>();
     require(expired(), "Device moving-wall displacement must expire the search skin");
+    const auto fluidDisplacement = [&] {
+        return cuda::maximumSPHNeighborDisplacementSquared(particles, boundaries, reference.positions(), nullptr, false);
+    };
+    require(fluidDisplacement() == 0.0, "Skipping static walls must reduce only fluid displacement");
+    particles.host()[1].setPosition({0.05, 0.0, 0.0});
+    particles.copyHostFieldToDeviceAsync<pointMass::positionField>();
+    require(reference.exceedsSkin(fluidDisplacement(), 0.02), "Skipping static walls must still detect fluid motion");
+    particles.host()[1].setPosition({std::numeric_limits<Real>::quiet_NaN(), 0.0, 0.0});
+    particles.copyHostFieldToDeviceAsync<pointMass::positionField>();
+    require(!math::isFinite(fluidDisplacement()), "Skipping static walls must retain invalid fluid-position detection");
     reference.invalidate();
     require(expired(), "A restored output snapshot must invalidate device reference positions");
+
+    const SPHParticleContainer emptyFluid;
+    require(!math::isFinite(cuda::maximumSPHNeighborDisplacementSquared(emptyFluid, boundaries, reference.positions(), nullptr, false)),
+            "Skipping static walls must still validate the total reference layout");
+    reference.captureDevice(emptyFluid, boundaries, nullptr);
+    require(cuda::maximumSPHNeighborDisplacementSquared(emptyFluid, boundaries, reference.positions(), nullptr, false) == 0.0,
+            "A compatible reference with no fluid must yield zero checked displacement");
 }
 
 void testInvalidComputedDensityParity()
@@ -82,19 +192,19 @@ void testInvalidComputedDensityParity()
     wallGrid.setUniform(boundaries, 0.06, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3});
     cuda::launchBuildSPHSpatialGrid(fluidGrid, deviceParticles);
     cuda::launchBuildVirtualParticleSpatialGrid(wallGrid, boundaries);
-    cpu::SPHInteraction interaction;
-    interaction.buildNeighborhood(cpuParticles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
-    const cpu::SPHInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, Vec3::zero()};
+    FluidNeighborhood neighborhood;
+    neighborhood.buildHost(cpuParticles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
+    const FluidInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, Vec3::zero()};
     const auto update = [&]
     {
-        interaction.updateDensity(cpuParticles, boundaries, parameters, 1.0e-5);
+        cpu::updateSPHDensity(neighborhood, cpuParticles, boundaries, parameters, 1.0e-5);
         cuda::launchUpdateSPHDensity(deviceParticles, boundaries, fluidGrid.device(), wallGrid.device(), parameters, 0.08, 1.0e-5);
         deviceParticles.copyDeviceToHostAsync();
         host_device_detail::synchronize(nullptr);
         require(!math::isFinite(cpuParticles.host()[0].densityRate()) && !math::isFinite(deviceParticles.host()[0].densityRate()), "Computed invalid density rates must survive on CPU and device");
         require(cpuParticles.host()[0].density() == deviceParticles.host()[0].density(), "CPU and GPU emergency density handling must agree");
-        const auto cpuStatistics = interaction.stateStatistics(cpuParticles, Vec3::zero());
-        const auto gpuStatistics = cuda::calculateSPHStateStatistics(deviceParticles, Vec3::zero());
+        const auto cpuStatistics = cpu::calculateFluidStateStatistics(cpuParticles, Vec3::zero());
+        const auto gpuStatistics = cuda::calculateFluidStateStatistics(deviceParticles, Vec3::zero());
         require(cpuStatistics.invalidValueCount_ > 0 && cpuStatistics.invalidValueCount_ == gpuStatistics.invalidValueCount_,
                 "Computed-rate diagnostics must match even when density/pressure became finite");
     };
@@ -113,9 +223,12 @@ void testInvalidComputedDensityParity()
         particle.setConstrained(true);
     deviceParticles.copyHostFieldToDeviceAsync<SPHParticle::constrainedField>();
     update();
-    interaction.initializeParticles(cpuParticles, 1000.0, 10.0);
-    cuda::launchInitializeSPHParticles(deviceParticles, 1000.0, 10.0);
-    require(interaction.stateStatistics(cpuParticles, Vec3::zero()).invalidValueCount_ == 0 && cuda::calculateSPHStateStatistics(deviceParticles, Vec3::zero()).invalidValueCount_ == 0,
+    cpu::initializeSPHParticles(cpuParticles, 1000.0, 10.0);
+    deviceParticles.copyDeviceToHostAsync();
+    host_device_detail::synchronize(nullptr);
+    cpu::initializeSPHParticles(deviceParticles, 1000.0, 10.0);
+    deviceParticles.copyHostToDeviceAsync();
+    require(cpu::calculateFluidStateStatistics(cpuParticles, Vec3::zero()).invalidValueCount_ == 0 && cuda::calculateFluidStateStatistics(deviceParticles, Vec3::zero()).invalidValueCount_ == 0,
             "Explicit initialization must reset the diagnostic latch on both backends");
 }
 
@@ -196,6 +309,7 @@ int main()
 {
     try
     {
+        testDenseDeviceGridBounds();
         testDeviceDisplacement();
         testInvalidComputedDensityParity();
         testActualCrossCellGuard(executionMode::GPU);

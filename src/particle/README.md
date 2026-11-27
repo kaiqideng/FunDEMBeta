@@ -20,8 +20,7 @@ pointMass
 | `particle` | Radius, material index, and DEM state for an ordinary sphere |
 | `LSParticle` | Level-set geometry reference, grid, surface, and mass properties |
 | `SPHParticle` | Density, pressure, density rate, and free-surface state |
-| `SPHJet` | Outlet geometry, prescribed speed, and duration for a finite SPH inlet source |
-| `virtualParticle` | Actual volume, normal, and interpolated state of an SPH wall sample |
+| `virtualParticle` | Owner-local geometry, effective volume, sampled world kinematics, and reaction force at an SPH wall sample |
 | `spatialGrid` | Particle background grid with at most four levels |
 
 ## Key Rules
@@ -61,7 +60,7 @@ The multilevel grid supports at most four levels. Finite-mass particles are assi
 
 ## State Inheritance and Device Layout
 
-Each derived type concatenates the base `DeviceLayout` with only its additional fields:
+The moving-object types generally extend the base `DeviceLayout`. Virtual wall samples select the base position, velocity, and force fields explicitly:
 
 | Layer | Added dynamic state |
 | --- | --- |
@@ -69,8 +68,8 @@ Each derived type concatenates the base `DeviceLayout` with only its additional 
 | `rigidBody` | Orientation, angular velocity, torque, inertia, inverse inertia |
 | `particle` | Radius and material index |
 | `LSParticle` | Geometry index only; grid/surface arrays are shared through the geometry container |
-| `SPHParticle` | Density, pressure, density rate, free-surface and inlet-constrained flags, viscous prior force |
-| `virtualParticle` | Local position/normal, volume, owner index, world normal, acceleration, prior force, coupling torque, previous kinematic velocity |
+| `SPHParticle` | Density, pressure, density rate, free-surface and constraint flags, viscous prior force |
+| `virtualParticle` | Local position and normal, effective volume, LS owner index, world normal, acceleration, prior force, and previous sampled velocity |
 
 The host object may contain additional references or vectors. Their absence from `DeviceLayout` is intentional. Kernel code receives lightweight device views assembled from the active field arrays.
 
@@ -124,19 +123,25 @@ An `LSParticle` has two intentionally different geometry access paths:
 - Host CPU search reads the copied grid and surface ranges stored with the particle for contiguous access.
 - CUDA kernels read the shared `LSGeometryContainer` through `geometryIndex_` to avoid repeating geometry arrays on the device.
 
-`setGeometry()` obtains volume, bounding radius, and unit-density inertia from the descriptor and combines them with material density. Fixed geometry leaves these values zero and produces infinite mass. Surface-node indices used by mapping and LS-LS contact refer to the central geometry surface-node container, not a particle-local expanded list.
+`setGeometry()` reads the volume, bounding radius, and unit-density inertia from the descriptor. Volume and inertia combine with the material density to give the rigid-body mass and inertia. Fixed geometry keeps its positive bounding radius for search and stores zero volume and inertia so the rigid body has infinite mass.
+
+An LS–LS Contact stores its master-local surface-node index. Each expanded `surfaceNodeMapping` row pairs that index and the LS owner with the shared geometry surface-node index used for device reads.
 
 ## SPH and Virtual Particles
 
 SPH material properties are uniform solver configuration. A user-created `SPHParticle` supplies position and velocity; insertion assigns mass and reference density. CPU and GPU interaction stages update density, pressure, density rate, force, and free-surface state.
 
-`SPHJet.h` defines a validated source value type with outlet center, direction, radius, speed, and duration. It does not derive from a particle or own emitted particles. The product `speed * duration` determines the finite nominal stroke and layer count, not a long preloaded pipe. `SPHDEM::addSPHJet()` initially fills a short upstream buffer, then appends particles at scheduled layer births. The solver owns stable source membership and the active buffer indices, applies inlet velocity/reference density there, and permanently releases particles that cross the outlet. `SPHJetParticleIndices(firstIndex)` reports all particles already created by that source, including released particles; membership can be noncontiguous when sources are interleaved.
-
 Each LS owner is sampled once when fluid particles are available. New owners use a uniform lattice anchored by the current first fluid particle and spaced by the configured SPH spacing. The LS grid is interpolated at each candidate point; solid-side samples within a two-smoothing-length boundary band receive one lattice-cell volume. Sampling is deferred while the fluid container is empty.
 
-Within the same solver, later initialization retains existing owner-local positions, normals and sample order and appends samples only for new LS owners. Fluid motion or an LS pose change therefore leaves the accepted local discretization intact. Coupling refreshes world positions and normals from the current owner pose, together with velocity, acceleration and loads. Inlet openings may mask a sample's active volume while retaining its local values and slot. Removing LS owners keeps surviving samples in order and remaps their owner indices through the returned compaction map. A legal explicit spacing or smoothing-length change invalidates the sampling and causes a fresh generation on the next initialization.
+Within the same solver, later initialization retains existing owner-local positions, normals and sample order and appends samples only for new LS owners. Fluid motion or an LS pose change therefore leaves the accepted local discretization intact. Coupling refreshes world positions and normals from the current owner pose, together with velocity, acceleration and loads. An application boundary hook can set a sample's active volume while retaining its local geometry and slot. Removing LS owners keeps surviving samples in order and remaps their owner indices through the returned compaction map. A legal explicit spacing or smoothing-length change invalidates the sampling and causes a fresh generation on the next initialization.
 
-`interaction/virtualParticleCoupling` owns the host owner mappings and accumulators used by those stages. Users never append virtual particles directly.
+`virtualParticleCoupling` owns the host owner ranges and allocates the
+velocity and acceleration sums when CPU or Hybrid first samples a moving
+boundary. Startup evaluates instantaneous kinematics from the owner
+state. Each sample keeps the previous world velocity for finite-difference
+prescribed motion. CPU and Hybrid use the host field. GPU uses its device field.
+The previous velocity survives the resets of the interval sums.
+[Boundary coupling implementation](../interaction/sphInteraction.h).
 
 ## Spatial-Grid Ownership
 

@@ -14,10 +14,6 @@ target_sources(
             contactMaterialFunctions.h
             bondFunctions.h
             sphFunctions.h
-            sphCouplingFunctions.h
-            sphJetFunctions.h
-            sphSourceDiscretization.h
-            sphSpatialGridFunctions.h
             cpu/parallelPolicy.h
             cpu/particleFunctions.h
             cpu/pointGrid.h

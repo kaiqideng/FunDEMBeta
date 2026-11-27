@@ -135,6 +135,12 @@ public:
         initializeStorage(particleCount, surfaceNodeMappings_.nodeCount(), true, stream);
     }
 
+    /** Refreshes dynamic LS contacts/Bonds and compact history while retaining unchanged surface mappings. */
+    void refreshLevelSetDevice(const LSParticleContainer& particles, cudaStream_t stream = nullptr)
+    {
+        initializeStorage(static_cast<int>(particles.hostSize()), surfaceNodeMappings_.nodeCount(), true, stream);
+    }
+
     /**
      * Prefix-sums the active range counts, reads the final total, and resizes the
      * logical contact array to the exact number produced by detection.

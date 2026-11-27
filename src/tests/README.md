@@ -16,14 +16,18 @@
 | `FunDEM.LSGeometry` | `LSGeometryTest.cpp` | Centroid frame, grid/query agreement, cached volume/inertia, fixed-wall defaults, geometry insertion without a second correction, and regeneration invalidation |
 | `FunDEM.LSPrimitive` | `LSPrimitiveTest.cpp` | Finite primitive topology, outward watertight surfaces and edge-spacing targets, exact distance cases, cavity preservation, integrated volume, local-frame bounds, rebuilds, and fixed policy |
 | `FunDEM.PointGrid` | `PointGridTest.cpp` | Exact self/cross radius pairs against brute force, inclusive thresholds, stable original indices, sparse/extreme-coordinate cases, thread-count determinism, and all CPU contact-family regressions |
-| `FunDEM.LSContactParallel` | `LSContactParallelTest.cpp` | Serial/parallel LS contact agreement, weighted pair masses, cache lifecycle, and stable node/history behavior |
+| `FunDEM.LSContactParallel` | `LSContactParallelTest.cpp` | Serial/parallel LS contact agreement, weighted pair masses, cache lifecycle, stable node/history behavior, and safe signed-distance sampling domains |
+| `FunDEM.RuntimeParticleMutation` | `RuntimeParticleMutationTest.cpp` | Component-selective sphere and LS velocity reset, removed energy, and continued integration |
+| `FunDEM.DeviceHandoff` | `DeviceHandoffTest.cpp` | Split continuation, runtime changes, transfer diagnostics, and Contact/Bond history across available backends |
+| `FunDEM.SurfaceNodeMapping` | `SurfaceNodeMappingTest.cpp` | Owner-local surface-node lookup, mapping lifecycle, and sparse and high-count query cases |
 | `FunDEM.ContactMaterial.GPU` | `ContactMaterialTest.cu` | 26 CPU/CUDA contact fixtures covering sphere–sphere, sphere–LS, LS–LS, infinite mass, both group switches, pure dampers, history, energy, and force/torque scattering on a nondefault stream |
+| `FunDEM.LSContactSearch.GPU` | `LSContactSearchTest.cu` | CUDA candidates against independent all-pairs truth for 720 randomly oriented Boxy grains and a drum wall, initialized slots and prefixes, nonempty penetrating wall-contact ranges, shared host/device sampler-domain guards, and 2,048 dynamic steps with actual contacts in each CPU/GPU/Hybrid mode |
+| `FunDEM.ThrustTemporaryStorage.GPU` | `ThrustTemporaryStorageTest.cu` | Synchronous and supported stream-ordered temporary allocation, nondefault-stream scans, cleanup-failure reporting, primary-exception preservation and subsequent allocation/scan recovery |
 | `FunDEM.Fiber` | `FiberTest.cpp` | Eleven-sphere bonded cantilever with one fixed end, zero gravity, a ramped 100 kN endpoint load, 0.001 global damping, and a `1e-9 m/s` maximum particle-speed limit |
 | `FunDEM.Math` | `MathTest.cu` | Vectors, matrices, quaternions, and host/device mathematical consistency |
 | `FunDEM.HostAoSDeviceSoA` | `HostAoSDeviceSoATest.cu` | Device layout, field access, size/copy semantics, and suffix append preserving an evolving Device prefix across growth |
 | `FunDEM.SPHState.CPU` | `SPHCPUStateTest.cpp` | CPU SPH neighborhoods, leading multirate state, current-time output, continuation, and stability limits |
-| `FunDEM.SPHCoupling` | `SPHCouplingTest.cpp` | Held-load DKD/KDK momentum budgets, pressure/viscous reaction, rotating solids, dense output, nested/throwing observations, public host copies, and split continuation on CPU/GPU/Hybrid |
-| `FunDEM.SPHJet` | `SPHJetTest.cpp` | True-inlet buffer generation and growing ownership, aperture masks, source discretization, one-way particle release, completion, multiple jets, time-step changes, snapshots and continuation |
+| `FunDEM.SPHCoupling` | `SPHCouplingTest.cpp` | Held hydraulic force and world torque, DKD/KDK momentum budgets, base-load retention, wall motion history across observations, dense output, runtime boundary sampling, and split continuation on CPU/GPU/Hybrid |
 | `FunDEM.SPHRobustness` | `SPHRobustnessTest.cpp` | Invalid computed-density diagnostics, search-skin expiry, safe source discretization, and integer-aligned acoustic-step limits |
 | `FunDEM.SPHState` | `SPHStateTest.cu` | Hybrid CUDA SPH kernels, leading multirate state, output snapshots, host/device consistency, and CPU/Hybrid numerical agreement |
 | `FunDEM.SPHRobustness.GPU` | `SPHRobustnessTest.cu` | Device displacement guards, CPU/GPU invalid-density diagnostics, and approaching-pair recovery during a reused advection interval in GPU/Hybrid modes |
@@ -44,7 +48,7 @@ for benchmark/reference inputs and reporting scope.
 
 ## Build and Run
 
-Open a terminal in the parent `workplace/` directory containing `FunDEMBeta/` and keep it there for all commands:
+Run these commands from the directory containing `FunDEMBeta/`. They place generated files in a sibling `build/` directory.
 
 ```bash
 cmake -S FunDEMBeta -B build -DBUILD_TESTING=ON -DFUNDEM_ENABLE_CUDA=ON
@@ -147,10 +151,50 @@ ctest --test-dir build -L cuda --output-on-failure
 
 | Configuration | Always-available coverage | Additional CUDA coverage |
 | --- | --- | --- |
-| CPU-only | Physics and contact formulas, material pairs, point-grid search, ownership, LS geometry/primitives, CPU SPH state/coupling/jets/robustness, fiber integration | None |
+| CPU-only | Physics and contact formulas, material pairs, point-grid search, ownership, LS geometry/primitives, CPU SPH state, coupling, and robustness, fiber integration | None |
 | CUDA-enabled | All C++ tests; guarded C++ fixtures also exercise available GPU/Hybrid paths | Math device parity, container round trips, contact-pair response parity, Hybrid SPH state, device search/density robustness |
 
-`FunDEM.Physics` includes small system-level checks such as backend tags, ownership rejection, geometry-driven contact-family selection, explicit pair response, wall acceleration, CPU parallel assembly, and fluid-wall reaction conservation in every available execution mode. `FunDEM.MaterialPair` verifies that disabling either group retains its values, explicit zero differs from a default, and LS stiffness configuration does not depend on a switch. `FunDEM.ContactPairResponse` independently checks the analytic Hertz–Mindlin formulas, normal-energy derivative, and conservation of pair damping under LS surface-node weighting. `FunDEM.ContactMaterial.GPU` compares the shared constitutive response and particle loads against CPU evaluation, including the two group switches and zero-spring damping. `FunDEM.SPHState.CPU` verifies that output cadence and split solves do not change CPU SPH state. The CUDA SPH test compares the same state against Hybrid execution.
+`FunDEM.Physics` includes small system-level checks such as backend tags, ownership rejection, geometry-driven contact-family selection, explicit pair response, wall acceleration, CPU parallel assembly, and fluid-wall reaction conservation in every available execution mode. `FunDEM.MaterialPair` verifies that disabling either group retains its values, explicit zero differs from a default, and LS stiffness configuration does not depend on a switch. `FunDEM.ContactPairResponse` independently checks the analytic Hertz–Mindlin formulas, normal-energy derivative, and conservation of pair damping under LS surface-node weighting. `FunDEM.ContactMaterial.GPU` compares the shared constitutive response and particle loads against CPU evaluation, including the two group switches and zero-spring damping. `FunDEM.SPHState.CPU` verifies that output cadence and split solves do not change CPU SPH state. The CUDA SPH state test compares host and Hybrid results. `FunDEM.SPHCoupling` also checks that zero-duration sampling and intermediate observation preserve the prescribed wall velocity history used for the next acceleration sample.
+
+### LS CUDA search consistency
+
+`fundem_ls_contact_search_test` builds the first Mixing drum filling stage with
+its centered HCP positions, geometry parameters and orientation seed. Its
+neighbor-only fixture temporarily sets the owned surface mapping's logical
+device length to zero. This isolates the production candidate kernels so the
+test can report an unwritten neighbor before a narrow-phase kernel reads it.
+The fixture restores the mapping length for full LS contact checks.
+
+A preallocated candidate array starts with `-1` in every slot. The test verifies
+inclusive prefixes, complete writes, valid unique slave indices and agreement
+with an independent all-pairs bounding-sphere query. Full detection checks each
+contact's expanded surface-node owner. Adjacent floating-point poses penetrate
+the cylindrical wall and require a nonempty grain-wall contact range; each
+dynamic backend also requires actual observed contacts. Test output records
+candidate and contact counts for these assertions. Production counting and filling share the
+same non-inlined spatial-grid traversal, keeping their candidate order and
+termination consistent.
+
+`ContactSamplingCases.h` supplies the same eight-node tests to host and CUDA
+checks. They cover valid interior/lower-boundary/zero-overlap samples,
+translated grids, excluded upper endpoints, NaN, infinities, extreme finite
+coordinates, degenerate dimensions and coordinate-scaling overflow. Rejected
+queries use a null sample pointer and require zero overlap and gradient,
+verifying that domain rejection precedes every grid read.
+
+Build and run this focused regression in a CUDA-enabled test configuration:
+
+```bash
+cmake --build build --target fundem_ls_contact_search_test
+ctest --test-dir build -R '^FunDEM\.LSContactSearch\.GPU$' --output-on-failure
+```
+
+### Thrust temporary-storage failure handling
+
+`fundem_thrust_temporary_storage_test` exercises both supported allocator modes
+with an independent CUDA stream. Explicit completion reports cleanup errors.
+Unwinding preserves the original algorithm exception while recording a release
+failure. A following round trip and scan verify continued allocator use.
 
 ## Labels and Intended Runtime
 
@@ -165,7 +209,7 @@ and Hybrid execution in this same C++ fixture.
 - `validation;cpu`: conditional external-reference benchmark checks.
 
 Labels classify test targets, not every branch in a test: C++ tests such as
-`FunDEM.SPHCoupling` and `FunDEM.SPHJet` also execute guarded GPU/Hybrid cases
+`FunDEM.SPHCoupling` also executes guarded GPU and Hybrid cases
 when compiled with CUDA. A registered test or coverage description is not a
 claim that it has passed on the current machine; retain the actual CTest output
 when reporting verification.
@@ -186,3 +230,38 @@ Useful invariants include action-reaction balance, momentum conservation, finite
 ## Failure Diagnosis
 
 Run the failing executable directly when CTest output is insufficient. For CUDA failures, confirm the configured architecture and current device before changing numerical tolerances. A CPU/GPU mismatch should first be reduced to one interaction or a few SPH particles; do not hide a systematic difference by widening tolerance globally.
+
+
+### Runtime device handoff
+
+`fundem_device_handoff_test` / `FunDEM.DeviceHandoff` runs CPU checks in every
+build and GPU/Hybrid checks in CUDA builds. Its fixture contains nonzero sphere
+and LS sliding springs, a loaded partially damaged Bond and a retained broken
+Bond. Uninterrupted and split solves must produce exactly equal particle,
+Contact and Bond state in each backend. Control-only refreshes must retain every spring/reference/damage field
+without advancing time or repeating immutable uploads, expanded mappings or
+search configuration. Separate cases exercise material and pair replacement,
+material growth, Bond insertion, geometry/particle insertion, particle removal,
+equal/changed boundary values, velocity reset and execution-mode changes.
+
+Build and run it with:
+
+```bash
+cmake --build build --target fundem_device_handoff_test
+ctest --test-dir build -R '^FunDEM[.]DeviceHandoff$' --output-on-failure
+```
+
+The existing RuntimeParticleMutation, SPHState, SPHRobustness and
+SPHCoupling checks remain relevant to retained state and virtual-boundary
+samples. SPH control changes retain the represented-time commit and physical
+boundary/coupling refresh; unchanged SPH continuation preserves its acoustic
+phase.
+
+
+`fundem_surface_node_mapping_test` / `FunDEM.SurfaceNodeMapping` checks the
+expanded LS owner/node lookup against the original linear reference. It covers
+valid nodes, missing owners/nodes, empty populations, regenerated geometry
+bindings, sparse/duplicate rows, and a million-entry mapping with repeated
+late-table queries.
+Runtime history reconstruction uses the ordered lookup while retaining the
+original mapping indices.

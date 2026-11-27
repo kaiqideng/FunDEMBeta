@@ -1,6 +1,6 @@
 #include "data/myLSObject.h"
 #include "solver/SPHDEM.h"
-#include "interaction/virtualParticleCoupling.h"
+#include "interaction/sphInteraction.h"
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
 #include "execution/cuda/integrationKernel.cuh"
@@ -42,6 +42,47 @@ LSParticle syntheticOwner()
     return owner;
 }
 
+void testGroupedBoundaryLoads()
+{
+    LSParticleContainer owners;
+    for (int index = 0; index < 3; ++index)
+        owners.host().push_back(syntheticOwner());
+    owners.host()[2].setPosition({2.0, 0.0, 0.0});
+    virtualParticleContainer samples;
+    samples.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
+    samples.host().emplace_back(Vec3::unitY(), Vec3::unitY(), 1.0, 0);
+    samples.host().emplace_back(Vec3::unitZ(), Vec3::unitZ(), 1.0, 2);
+    virtualParticleCoupling coupling;
+    coupling.initialize(samples, owners, Vec3::zero());
+    samples.host()[0].setForce({0.0, 1.0, 0.0});
+    samples.host()[1].setForce({-2.0, 0.0, 0.0});
+    samples.host()[2].setForce({4.0, 0.0, 0.0});
+    const Vec3 baseForce{1.0, 0.0, 0.0};
+    const Vec3 baseTorque{2.0, 0.0, 0.0};
+    owners.host()[0].setForce(baseForce);
+    owners.host()[1].setForce(baseForce);
+    owners.host()[1].setTorque(baseTorque);
+    coupling.captureBaseLoads(owners);
+    coupling.collectForceAndTorque(samples, owners);
+    coupling.composeLoads(owners);
+    coupling.composeLoads(owners);
+    requireNear(owners.host()[0].force(), {-1.0, 1.0, 0.0}, "Grouped loads must retain base force and add each sample once");
+    requireNear(owners.host()[0].torque(), {0.0, 0.0, 3.0}, "Grouped samples must sum each owner's torques");
+    requireNear(owners.host()[1].force(), baseForce, "An empty owner must retain its base force");
+    requireNear(owners.host()[1].torque(), baseTorque, "An empty owner must retain its base torque");
+    requireNear(owners.host()[2].force(), {4.0, 0.0, 0.0}, "Owner ranges must skip empty ranges");
+    requireNear(owners.host()[2].torque(), {0.0, 4.0, 0.0}, "Torque must use the associated owner's position");
+
+    samples.host()[0].setForce({1.0e20, 0.0, 0.0});
+    samples.host()[1].setForce(Vec3::zero());
+    coupling.collectForceAndTorque(samples, owners);
+    coupling.composeLoads(owners);
+    samples.host()[0].setForce(Vec3::zero());
+    coupling.collectForceAndTorque(samples, owners);
+    coupling.composeLoads(owners);
+    requireNear(owners.host()[0].force(), baseForce, "Replacing a dominant fluid force must restore the original base force exactly");
+}
+
 void testHeldWorldTorqueAndKDKBudget()
 {
     LSParticleContainer owners;
@@ -52,12 +93,12 @@ void testHeldWorldTorqueAndKDKBudget()
     coupling.initialize(samples, owners, Vec3::zero());
     samples.host()[0].setForce({0.0, 1.0, 0.0});
     coupling.collectForceAndTorque(samples, owners);
-    const auto oldState = coupling;
+    const auto oldLoads = coupling.ownerLoads().host();
 
     LSParticle& owner = owners.host()[0];
     const Real halfAngle = math::pi / 8.0;
     owner.setOrientation({std::cos(halfAngle), 0.0, 0.0, std::sin(halfAngle)});
-    coupling.applyForceAndTorque(owners);
+    coupling.composeLoads(owners);
     requireNear(owner.torque(), {0.0, 0.0, 1.0}, "A rotated owner must retain the last world torque until fluid refresh");
 
     constexpr int stepCount = 5;
@@ -83,12 +124,14 @@ void testHeldWorldTorqueAndKDKBudget()
     {
         owner.setForce(externalForce);
         owner.setTorque(Vec3::zero());
-        coupling.applyForceAndTorque(owners);
+        coupling.captureBaseLoads(owners);
+        coupling.composeLoads(owners);
         owner.updateVelocityAndAngularVelocity(Vec3::zero(), 0.5 * step);
         owner.updatePositionAndOrientation(step);
         owner.setForce(externalForce);
         owner.setTorque(Vec3::zero());
-        coupling.applyForceAndTorque(owners);
+        coupling.captureBaseLoads(owners);
+        coupling.composeLoads(owners);
         owner.updateVelocityAndAngularVelocity(Vec3::zero(), 0.5 * step);
     }
     requireNear(owner.velocity() / owner.inverseMass(),
@@ -99,10 +142,8 @@ void testHeldWorldTorqueAndKDKBudget()
     requireNear(3.0 * owner.angularVelocity(), interval * newTorque, "Every solid half kick must use the same held world torque");
     require(math::norm(newTorque - oldTorque) > 0.1, "Held-wrench test must change the prior reaction");
 
-    coupling = oldState;
-    owner.setForce(Vec3::zero());
-    owner.setTorque(Vec3::zero());
-    coupling.applyForceAndTorque(owners);
+    coupling.ownerLoads().host() = oldLoads;
+    coupling.composeLoads(owners);
     requireNear(owner.force(), oldForce, "Restoring coupling state must restore the held force");
     requireNear(owner.torque(), oldTorque, "Restoring coupling state must restore the held torque");
 }
@@ -120,11 +161,17 @@ protected:
     }
 };
 
-void configureBoundary(SPHDEM& simulation, bool nearbyFluid, bool rotating = false, bool infinite = false, Real dynamicViscosity = 0.0, bool withFluid = true)
+void configureBoundary(SPHDEM& simulation,
+                       bool nearbyFluid,
+                       bool rotating = false,
+                       bool infinite = false,
+                       Real dynamicViscosity = 0.0,
+                       bool withFluid = true,
+                       const Vec3& gravity = Vec3::zero())
 {
     constexpr Real spacing = 0.02;
     simulation.setBoundary({-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3});
-    simulation.setGravity(Vec3::zero());
+    simulation.setGravity(gravity);
     simulation.setTimeStep(1.0e-5);
     simulation.setSPHProperties(spacing, 1.3 * spacing, 1000.0, dynamicViscosity);
     simulation.setSPHMaximumVelocity(1.0);
@@ -442,12 +489,149 @@ void testPrescribedAccelerationHistory()
     coupling.accumulateKinematics(samples, owners, Vec3::zero(), step);
     coupling.prepareKinematics(samples, owners, Vec3::zero(), 2);
     requireNear(samples.host()[0].acceleration(), {1.0, 0.0, 0.0}, "Prepared boundary acceleration must average the completed velocity differences");
-    const auto saved = coupling;
-    coupling.clearKinematics();
-    coupling = saved;
+    const auto savedSamples = samples.host();
+    coupling.prepareKinematics(samples, owners, Vec3::zero(), 0);
+    samples.host() = savedSamples;
     coupling.accumulateKinematics(samples, owners, Vec3::zero(), step);
     coupling.prepareKinematics(samples, owners, Vec3::zero(), 3);
-    requireNear(samples.host()[0].acceleration(), {2.0 / 3.0, 0.0, 0.0}, "Restoring a boundary snapshot must preserve its finite-difference history");
+    requireNear(samples.host()[0].acceleration(), {2.0 / 3.0, 0.0, 0.0}, "A temporary boundary view must preserve the finite-difference history");
+
+    coupling.clearKinematics();
+    owners.host()[0].setVelocity({5.0 * step, 0.0, 0.0});
+    coupling.accumulateKinematics(samples, owners, Vec3::zero(), 0.0);
+    coupling.clearKinematics();
+    coupling.accumulateKinematics(samples, owners, Vec3::zero(), step);
+    coupling.prepareKinematics(samples, owners, Vec3::zero(), 1);
+    requireNear(samples.host()[0].acceleration(), {3.0, 0.0, 0.0}, "Zero-duration sampling must preserve the last prescribed velocity");
+}
+
+void testFiniteMassPrescribedSamples()
+{
+    LSParticleContainer owners;
+    owners.host().push_back(syntheticOwner());
+    owners.host().push_back(syntheticOwner());
+    owners.host()[0].setVelocity({1.0, 0.0, 0.0});
+    owners.host()[0].setAngularVelocity({0.0, 0.0, 2.0});
+
+    virtualParticleContainer samples;
+    samples.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
+    samples.host().emplace_back(Vec3::unitY(), Vec3::unitY(), 1.0, 1);
+
+    virtualParticleCoupling coupling;
+    coupling.setPrescribedMotionMask({1, 0}, owners.hostSize());
+    coupling.reset();
+    const Vec3 gravity{0.0, 0.0, -9.81};
+    coupling.initialize(samples, owners, gravity);
+    requireNear(samples.host()[0].acceleration(), {-4.0, 0.0, 0.0}, "Prescribed startup must retain centripetal acceleration and omit dynamic acceleration");
+    requireNear(samples.host()[1].acceleration(), gravity, "An unconstrained owner must keep its gravity acceleration");
+
+    constexpr Real step = 0.01;
+    owners.host()[0].setVelocity({1.0 + 2.0 * step, 0.0, 0.0});
+    coupling.accumulateKinematics(samples, owners, gravity, step);
+    coupling.prepareKinematics(samples, owners, gravity, 1);
+    requireNear(samples.host()[0].acceleration(), {2.0, 0.0, 0.0}, "A finite prescribed owner must use the actual sample velocity difference");
+    requireNear(samples.host()[1].acceleration(), gravity, "Marking one owner must not affect the other");
+
+    coupling.setPrescribedMotionMask({}, owners.hostSize());
+    coupling.initialize(samples, owners, gravity);
+    requireNear(samples.host()[0].acceleration(), {-4.0, 0.0, -9.81}, "Removing a motion constraint must restore force-derived kinematics");
+    require(owners.host()[0].inverseMass() == 0.5 && owners.host()[1].inverseMass() == 0.5, "Boundary-motion flags must preserve the owners' physical masses");
+}
+
+void testFiniteMassPrescribedSolver(executionMode mode)
+{
+    class ControlledBoundary : public SPHDEM
+    {
+    public:
+        ControlledBoundary(executionMode mode, bool prescribed) : SPHDEM(mode), prescribed_(prescribed)
+        {
+            setSPHBoundaryMotionExpected(true);
+        }
+
+    protected:
+        std::vector<unsigned char> prescribedLSMotionMask() const override
+        {
+            return prescribed_ ? std::vector<unsigned char>{1} : std::vector<unsigned char>{};
+        }
+
+    private:
+        bool prescribed_;
+    };
+
+    const Vec3 gravity{0.0, 0.0, -9.81};
+    for (const bool prescribed : {true, false})
+    {
+        ControlledBoundary simulation{mode, prescribed};
+        configureBoundary(simulation, false, false, false, 0.0, true, gravity);
+        const auto verify = [&](const solver&)
+        {
+            const auto& samples = simulation.virtualParticles().host();
+            require(!samples.empty(), "A finite-mass boundary must have SPH samples");
+            for (const auto& sample : samples)
+                requireNear(sample.acceleration(), prescribed ? Vec3::zero() : gravity, "Finite-mass boundary acceleration must honor its prescribed-motion flag");
+        };
+        simulation.observeCurrentState(verify);
+        // The first left endpoint is stationary in both cases. The unconstrained
+        // body acquires gravity acceleration during the step.
+        simulation.step();
+        simulation.observeCurrentState(verify);
+    }
+}
+
+void testLazyBoundaryMotionAfterInitialization()
+{
+    LSParticleContainer owners;
+    owners.host().push_back(syntheticOwner());
+    owners.host()[0].setInfiniteMass();
+    virtualParticleContainer samples;
+    samples.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
+    virtualParticleCoupling coupling;
+    coupling.initialize(samples, owners, Vec3::zero());
+    coupling.prepareKinematics(samples, owners, Vec3::zero(), 0);
+    requireNear(samples.host()[0].velocity(), Vec3::zero(), "Static boundary preparation must work before any samples are accumulated");
+
+    constexpr Real step = 0.01;
+    owners.host()[0].setVelocity({2.0 * step, 0.0, 0.0});
+    coupling.accumulateKinematics(samples, owners, Vec3::zero(), step);
+    coupling.prepareKinematics(samples, owners, Vec3::zero(), 1);
+    requireNear(samples.host()[0].acceleration(), {2.0, 0.0, 0.0}, "The first moving sample must use the initialized stationary velocity");
+
+    samples.host().emplace_back(Vec3::unitY(), Vec3::unitY(), 1.0, 0);
+    coupling.initialize(samples, owners, Vec3::zero());
+    owners.host()[0].setVelocity({5.0 * step, 0.0, 0.0});
+    coupling.accumulateKinematics(samples, owners, Vec3::zero(), step);
+    coupling.prepareKinematics(samples, owners, Vec3::zero(), 1);
+    for (const auto& sample : samples.host())
+    {
+        requireNear(sample.velocity(), {5.0 * step, 0.0, 0.0}, "Reinitializing boundary samples must discard earlier velocity sums");
+        requireNear(sample.acceleration(), {3.0, 0.0, 0.0}, "Reinitializing boundary samples must establish a fresh motion reference");
+    }
+}
+
+void testPrescribedHistoryAcrossObservation(executionMode mode)
+{
+    class AcceleratingWall : public SPHDEM
+    {
+    public:
+        explicit AcceleratingWall(executionMode mode) : SPHDEM(mode) { setSPHBoundaryMotionExpected(true); }
+
+    protected:
+        void beforeLSParticleDrift(cpu::mode) override { mutableLSParticles().host().front().setVelocity({time(), 0.0, 0.0}); }
+    } simulation{mode};
+
+    configureBoundary(simulation, false, false, true);
+    simulation.step();
+    simulation.step();
+    simulation.observeCurrentState([](const solver&) {});
+    simulation.step();
+    simulation.observeCurrentState(
+        [&](const solver&)
+        {
+            const auto& samples = simulation.virtualParticles().host();
+            require(!samples.empty(), "The prescribed-wall history test requires boundary samples");
+            for (const auto& sample : samples)
+                requireNear(sample.acceleration(), {2.0 / 3.0, 0.0, 0.0}, "Reading a result must preserve prescribed wall history");
+        });
 }
 
 void testPrescribedRotationDifference()
@@ -657,23 +841,41 @@ void testDeviceHeldTorqueAndKDKBudget()
     LSParticleContainer owners;
     owners.setUseDevice(true);
     owners.host().push_back(syntheticOwner());
+    const Vec3 baseForce{2.0, 0.0, 0.0};
+    const Vec3 baseTorque{3.0, 0.0, 0.0};
+    owners.host()[0].setForce(baseForce);
+    owners.host()[0].setTorque(baseTorque);
+    LSBoundaryLoadContainer loads;
     virtualParticleContainer samples;
     samples.setUseDevice(true);
     samples.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
     samples.host()[0].setForce({0.0, 1.0, 0.0});
     owners.copyHostToDeviceAsync();
     samples.copyHostToDeviceAsync();
-    cuda::launchRefreshVirtualParticleCouplingLoads(samples, owners);
+    cuda::launchCollectSPHHydraulicLoads(samples, owners, loads);
     const Real halfAngle = math::pi / 8.0;
     owners.host()[0].setOrientation({std::cos(halfAngle), 0.0, 0.0, std::sin(halfAngle)});
     owners.copyHostFieldToDeviceAsync<rigidBody::orientationField>();
-    cuda::launchAddVirtualParticleForceAndTorque(owners, samples);
+    cuda::launchComposeSPHLoads(owners, loads, nullptr, true);
+    cuda::launchComposeSPHLoads(owners, loads);
     owners.copyDeviceToHostAsync();
     host_device_detail::synchronize(nullptr);
-    requireNear(owners.host()[0].torque(), {0.0, 0.0, 1.0}, "GPU must hold world torque while owner orientation changes");
+    requireNear(owners.host()[0].force(), baseForce + Vec3::unitY(), "GPU must preserve the base and apply the hydraulic load once");
+    requireNear(owners.host()[0].torque(), baseTorque + Vec3::unitZ(), "GPU must hold world torque while owner orientation changes");
+    const virtualParticleContainer emptySamples;
+    cuda::launchCollectSPHHydraulicLoads(emptySamples, owners, loads);
+    cuda::launchComposeSPHLoads(owners, loads);
+    owners.copyDeviceToHost();
+    requireNear(owners.host()[0].force(), baseForce, "GPU must clear previous hydraulic force when no wall samples remain");
+    requireNear(owners.host()[0].torque(), baseTorque, "GPU must preserve the base torque when no wall samples remain");
+    owners.host()[0].setForce(Vec3::zero());
+    owners.host()[0].setTorque(Vec3::zero());
+    owners.copyHostFieldToDeviceAsync<rigidBody::forceField>();
+    owners.copyHostFieldToDeviceAsync<rigidBody::torqueField>();
     samples.host()[0].setForce({0.0, 4.0, 0.0});
     samples.copyHostFieldToDeviceAsync<pointMass::forceField>();
-    cuda::launchRefreshVirtualParticleCouplingLoads(samples, owners);
+    cuda::launchCollectSPHHydraulicLoads(samples, owners, loads);
+    cuda::launchComposeSPHLoads(owners, loads, nullptr, true);
 
     SPHParticleContainer fluid;
     fluid.setUseDevice(true);
@@ -689,14 +891,9 @@ void testDeviceHeldTorqueAndKDKBudget()
     cuda::launchIntegrateSPHPosition(fluid, 0.5 * interval);
     for (int index = 0; index < stepCount; ++index)
     {
-        host_device_detail::checkCuda(cudaMemsetAsync(owners.device<pointMass::forceField>(), 0, sizeof(Vec3), nullptr), "Clear held-wrench test force");
-        host_device_detail::checkCuda(cudaMemsetAsync(owners.device<rigidBody::torqueField>(), 0, sizeof(Vec3), nullptr), "Clear held-wrench test torque");
-        cuda::launchAddVirtualParticleForceAndTorque(owners, samples);
         cuda::launchVelocityAndAngularVelocityIntegration(owners, Vec3::zero(), 0.5 * step);
         cuda::launchPositionAndOrientationIntegration(owners, step);
-        host_device_detail::checkCuda(cudaMemsetAsync(owners.device<pointMass::forceField>(), 0, sizeof(Vec3), nullptr), "Clear held-wrench test force");
-        host_device_detail::checkCuda(cudaMemsetAsync(owners.device<rigidBody::torqueField>(), 0, sizeof(Vec3), nullptr), "Clear held-wrench test torque");
-        cuda::launchAddVirtualParticleForceAndTorque(owners, samples);
+        cuda::launchComposeSPHLoads(owners, loads);
         cuda::launchVelocityAndAngularVelocityIntegration(owners, Vec3::zero(), 0.5 * step);
     }
     owners.copyDeviceToHostAsync();
@@ -756,9 +953,14 @@ int main()
 {
     try
     {
+        testGroupedBoundaryLoads();
         testHeldWorldTorqueAndKDKBudget();
         testCompleteEndpointAcceleration();
         testPrescribedAccelerationHistory();
+        testFiniteMassPrescribedSamples();
+        testFiniteMassPrescribedSolver(executionMode::CPU);
+        testLazyBoundaryMotionAfterInitialization();
+        testPrescribedHistoryAcrossObservation(executionMode::CPU);
         testPrescribedRotationDifference();
         testCoupledMomentumAndObservations(executionMode::CPU);
         testCoupledMomentumAndObservations(executionMode::CPU, 0.2);
@@ -769,6 +971,9 @@ int main()
         testBoundaryRetryAndOwnerRemoval(executionMode::CPU);
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
         testDevicePrescribedAcceleration();
+        testFiniteMassPrescribedSolver(executionMode::GPU);
+        testFiniteMassPrescribedSolver(executionMode::Hybrid);
+        testPrescribedHistoryAcrossObservation(executionMode::Hybrid);
         testDeviceHeldTorqueAndKDKBudget();
         testCoupledMomentumAndObservations(executionMode::GPU);
         testCoupledMomentumAndObservations(executionMode::Hybrid);

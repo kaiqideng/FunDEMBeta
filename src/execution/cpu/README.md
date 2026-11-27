@@ -51,11 +51,10 @@ const auto pairs = fundem::cpu::findPointPairs(centers, 0.75);
 // pairs[0] refers to original centers[0] and centers[1]; no contact is implied.
 ```
 
-The point grid is nonperiodic and CPU-only. It neither creates periodic images
-nor applies `math::periodicDomain`; an external boundary policy must provide any
-additional image queries. It is separate from the CUDA particle `spatialGrid`
-and from the SPH engine's neighborhood cache. Sharing this broad-phase index does
-not replace the existing sphere/LS narrow-phase or contact history.
+The point grid provides CPU-only, nonperiodic queries. External boundary code
+supplies any periodic image queries. CUDA particle grids and SPH neighborhoods
+use their own storage. Contact search supplies sphere/LS narrow-phase tests
+and contact history.
 
 `FunDEM.PointGrid` compares self/cross results with exact brute force, including
 threshold endpoints, coincident points, sparse scenes and extreme coordinates.
@@ -68,15 +67,21 @@ Shared numerical formulas at the root of `execution/` operate on values and are 
 
 The CPU search caches pair rotations and relative positions for one search, then samples the slave SDF in local coordinates through the shared `sampleLevelSetContact` helper. This runtime CPU cache does not add device-layout state; the shared world-space contact-query wrapper used by CUDA is preserved.
 
-Persistent contact histories, SPH neighbor lists, displacement references, and virtual-boundary coupling accumulators belong to `interaction/`. Its CPU SPH engine applies shared formulas to its own cached neighborhoods; it includes `parallelPolicy.h` for the common loop threshold without depending on generic rigid-particle assembly helpers.
+Persistent contact histories and SPH caches belong to `interaction/`.
+`FluidNeighborhood` owns both compressed host neighbor lists and the
+reference positions for the displacement check. CPU SPH stage functions
+apply shared formulas using these lists and the loop threshold from
+`parallelPolicy.h`. CPU and Hybrid assemble LS loads on the host. Their
+boundary coupling allocates motion sums for moving samples and maintains
+separate per-owner fields for the base load and the fluid reaction.
 
 `addContactForceAndTorque(..., historyTimeStep, preserveHistory)` and
 `addBondForceAndTorque(..., preserveHistory)` default to ordinary history
 updates. The solver sets `preserveHistory=true` only for an explicit runtime
 cache/load refresh: Contact sliding, rolling and torsional springs are restored
 after force evaluation, while `bond::calculateForce(false)` reevaluates response
-without evolving damage. It is not enough to assume a zero history time step
-also prevents every irreversible update.
+with damage held at its current value. The explicit switch protects these
+histories independently of the supplied time step.
 
 Bond assembly refreshes each endpoint body's current copy before evaluation.
 It accumulates the Bond force with opposite signs and obtains each particle

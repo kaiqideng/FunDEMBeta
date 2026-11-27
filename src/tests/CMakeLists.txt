@@ -69,12 +69,6 @@ fundem_add_cpp_test(
 fundem_add_cpp_test(fundem_sph_robustness_test FunDEM.SPHRobustness SPHRobustnessTest.cpp)
 
 fundem_add_cpp_test(
-    fundem_sph_jet_test
-    FunDEM.SPHJet
-    SPHJetTest.cpp
-)
-
-fundem_add_cpp_test(
     fundem_sph_coupling_test
     FunDEM.SPHCoupling
     SPHCouplingTest.cpp
@@ -149,6 +143,18 @@ if(FUNDEM_HAS_CUDA)
     )
 
     fundem_add_cuda_test(
+        fundem_ls_contact_search_test
+        FunDEM.LSContactSearch.GPU
+        LSContactSearchTest.cu
+    )
+
+    fundem_add_cuda_test(
+        fundem_thrust_temporary_storage_test
+        FunDEM.ThrustTemporaryStorage.GPU
+        ThrustTemporaryStorageTest.cu
+    )
+
+    fundem_add_cuda_test(
         fundem_host_device_test
         FunDEM.HostAoSDeviceSoA
         HostAoSDeviceSoATest.cu
@@ -171,5 +177,10 @@ endif()
 fundem_add_cpp_test(fundem_bond_fracture_test FunDEM.BondFracture BondFractureTest.cpp)
 fundem_add_cpp_test(fundem_bond_definition_test FunDEM.BondDefinition BondDefinitionTest.cpp)
 fundem_add_cpp_test(fundem_runtime_particle_mutation_test FunDEM.RuntimeParticleMutation RuntimeParticleMutationTest.cpp)
+fundem_add_cpp_test(fundem_device_handoff_test FunDEM.DeviceHandoff DeviceHandoffTest.cpp)
+set_tests_properties(FunDEM.DeviceHandoff PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2" TIMEOUT 120)
 
 add_subdirectory(BondFracture)
+
+fundem_add_cpp_test(fundem_surface_node_mapping_test FunDEM.SurfaceNodeMapping SurfaceNodeMappingTest.cpp)
+set_tests_properties(FunDEM.SurfaceNodeMapping PROPERTIES TIMEOUT 60)

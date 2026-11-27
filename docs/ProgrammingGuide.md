@@ -268,14 +268,24 @@ objects. The new solver starts at time zero. This differs from repeated
 `solve()` on the same live solver.
 
 For SPH, an explicitly captured `SPHContinuationState` can preserve the
-represented physical particle fields and finite Jet progress through
-`captureContinuationState()` / `restoreContinuationState()`. Restore rebases
-source clocks to elapsed zero, then computes fresh neighborhoods and loads
-for a new acoustic interval. It deliberately does not resume the previous
-private leading endpoint or multirate phase. A plain visualization frame
-without that physical/source payload remains insufficient. See the
+represented timestamp and physical particle fields through
+`captureContinuationState()` and `restoreContinuationState()`. Restore starts
+at elapsed zero and builds fresh neighborhoods and loads for a new acoustic
+interval. The derived application restores any source policy and progress
+separately. See the
 [SPH physical-state contract](../src/solver/README.md#restoring-represented-time-sph-physical-state)
 before implementing a frontend.
+
+In a derived `SPHDEM` solver, use `addLSParticleExternalForceAndTorque()`
+for independent additive loads, such as a fixed force or moment. The solver
+saves these with contact and bond loads. Use `finalizeLSParticleLoads()`
+for forces that depend on the composed load, such as force-dependent damping,
+or for a kinematic load constraint. The finalizer runs after the fluid and
+solid loads are combined, both at acoustic refresh and at normal solid-force
+assembly. Use the CPU overload in CPU and Hybrid modes, and the CUDA
+overload in GPU mode.
+[SPH load assembly](../src/solver/README.md#force-assembly-order)
+shows the full order.
 
 Scheduled output includes step zero but does not force a final frame when
 the last step is off cadence. `writeOutput()` writes immediately and resets

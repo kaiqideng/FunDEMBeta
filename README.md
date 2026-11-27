@@ -12,6 +12,12 @@ the [model-construction guide](docs/UserGuide.md#6-model-construction),
 [runtime-edit contract](docs/UserGuide.md#114-completed-step-resets-and-particle-removal)
 and [SPH guide](docs/UserGuide.md#14-sphdem) for their scope and limitations.
 
+Repeated device solves reuse unchanged material, geometry/SDF and search
+configuration while refreshing current loads and interaction history for
+physical edits. The [solver lifecycle guide](src/solver/README.md#explicit-runtime-mutations)
+and [device-handoff regression](src/tests/README.md#runtime-device-handoff)
+describe the invalidation and continuation contracts.
+
 Using a Mac? Follow the dedicated [macOS quick start](README_macOS.md) for a CPU-only build on Apple Silicon or Intel.
 
 Create a parent directory named `workplace` and open a terminal there before following this guide. Keep the terminal in `workplace/` for every command below; the source checkout and build directory will be `workplace/FunDEMBeta/` and `workplace/build/`.
@@ -44,6 +50,12 @@ solver
     ├── SphereDEM  spheres coupled to level-set particles
     └── SPHDEM     SPH coupled to level-set particles
 ```
+
+In `SPHDEM`, the fluid advances with drift–kick–drift. At each acoustic step
+the solver updates the per-body fluid force and world-frame torque. The solid
+kick–drift–kick steps combine that held reaction with their own contact, bond,
+and additive external loads. See [SPH coupling and time synchronization](docs/SPH_CORRECTIONS.md)
+for boundary sampling, observations, and continuation.
 
 The core library and its tests live under [`src/`](src/README.md). The repository root keeps the CMake entry point, documentation, build support, tutorials, examples, and validation cases:
 
@@ -265,8 +277,15 @@ PY
 
 ## Verification and known limits
 
-Core regression tests live in [src/tests](src/tests/README.md). The
-[validation guide](validation/README.md) documents reference comparisons and
+Core regression tests live in [src/tests](src/tests/README.md).
+`FunDEM.LSContactSearch.GPU` compares CUDA candidate ranges with all-pairs
+queries for a 721-particle drum fixture and exercises nonempty wall contacts
+and CPU/GPU/Hybrid dynamic search. Counting and filling share one device
+traversal. Shared sampling rejects invalid grid coordinates before integer
+conversion. `FunDEM.ThrustTemporaryStorage.GPU` checks temporary-allocation
+cleanup and preservation of the original failure during exception unwinding.
+SDF interpolation and force formulas continue through the shared helpers.
+The [validation guide](validation/README.md) documents reference comparisons and
 their physical-validation limits. The
 [LAMMPS](validation/LAMMPSComparison/README.md) and
 [PFC](validation/PFCComparison/README.md) categories include English Markdown

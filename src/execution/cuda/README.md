@@ -12,24 +12,24 @@
 | `contactDetectionKernel.*` | Detect neighbors and contacts for three particle combinations and write prefix results |
 | `contactForceKernel.*` | Evaluate contact force/torque and atomically accumulate particle loads |
 | `bondForceKernel.*` | Refresh bond copies, evaluate damage, and accumulate force/torque |
-| `sphInteractionKernel.*` | Query SPH background grids and evaluate density, fluid–fluid, and fluid–wall interactions |
-| `sphJetKernel.*` | Impose inlet velocity/reference density on active layers of a short finite-duration jet buffer |
+| `sphInteractionKernel.*` | Advance SPH density and motion and evaluate fluid and wall interactions |
 
 ## Key Rules
 
-- `.cu/.cuh` filenames and `__global__` function names end in `Kernel`.
+- Use the `Kernel` suffix for kernel implementation/header pairs and for `__global__` function names.
 - Public launch functions do not use the `Kernel` suffix.
-- Every launch interface accepts `cudaStream_t` explicitly and performs no device-wide synchronization; upper layers synchronize after a complete copy chain when host results are required.
+- Every launch interface accepts `cudaStream_t`. Launches and copies follow the supplied stream. Calls that return a host decision wait for the relevant stream work.
 - Use atomic accumulation only when multiple threads write the same particle force or torque. Private contact, bond, and SPH state is written directly to its own slot.
-- Declare public lightweight device views in `.cuh` files; views private to one implementation may remain in a `.cu` file.
+- Keep public device views with their particle or container type. Keep kernel-specific views in the owning `.cu` file.
 - Containers and solvers own device allocation, host/device copies, and solve-stage transitions.
 
-Contact detection exposes three final launch flows: sphere–sphere, sphere–LS, and LS–LS. LS–LS includes a separate area-weighted effective-mass stage. CUDA SPH normally builds its background grids at advection preparation. Exhausted displacement allowances, appended jet layers, or changed inlet openings can require earlier rebuilds; it is not restricted to exactly one build per advection interval.
+Contact detection exposes three final launch flows: sphere–sphere, sphere–LS, and LS–LS. LS–LS includes a separate area-weighted effective-mass stage. CUDA SPH normally builds its background grids at advection preparation. Exhausted displacement allowances, appended fluid particles, and changed wall quadrature can trigger earlier rebuilds.
 
 ## Extension Guide
 
 - Let launchers handle zero-length work, and retain valid-count bounds checks inside kernels.
 - Keep sorted-slot indices separate from original particle indices; particle reads use `particleIndex_[sortedIndex]`.
+- Initialize traversal output indices and grid levels to `-1`. Read outputs only after `next()` returns true; each successful call must assign every output.
 - Never retain host pointers in kernels or assume identical Host AoS and Device SoA memory layouts.
 - Do not hide backend checks inside launchers; calling a launcher means the upper layer has already selected the GPU path.
 - After changing a host `DeviceLayout`, update the corresponding device views, launchers, and round-trip tests.
@@ -44,7 +44,7 @@ solver-selected GPU stage
         -> cudaGetLastError validation
 ```
 
-Launchers enqueue work and return without synchronizing. A following kernel on the same stream observes prior writes automatically. Synchronization is required only before the CPU consumes results or when a synchronous public copy promises completion.
+Ordinary launchers enqueue work. A following kernel on the same stream observes prior writes automatically. SPH displacement and state reductions return host results for solver decisions.
 
 ## Spatial-Grid Data Flow
 
@@ -56,13 +56,21 @@ Launchers enqueue work and return without synchronizing. A following kernel on t
 
 The multilevel rigid grid reserves a final level for infinite-mass particles. SPH uses uniform fluid and virtual-particle grids; their interaction kernels query cells directly rather than materializing a device neighbor list.
 
+Candidate counting and filling call the same non-inlined
+`spatialGridSearch::next()` device traversal. Their candidate sequence and
+termination must agree: prefix sums allocate exact owner ranges, and filling
+must initialize every slot in those ranges before narrow-phase sampling reads
+it. `FunDEM.LSContactSearch.GPU` verifies these invariants using a drum-wall
+fixture and dynamic CPU/GPU/Hybrid cases. SDF interpolation and contact-response
+formulas continue through the shared execution helpers.
+
 For SPH periodic axes, `launchBuildSPHSpatialGrid()` and
 `launchBuildVirtualParticleSpatialGrid()` accept the configured domain. Hashing
 uses periodic cell coordinates, while particle fields keep continuous physical
 coordinates. The shared cell-range helpers visit each occupied image cell at
 most once, and every interaction uses its minimum-image separation. A periodic
 wall contribution is accumulated to the original LS owner with its physical
-local lever arm. This does not make the ordinary DEM contact pipeline periodic.
+local lever arm. The ordinary DEM contact pipeline follows its own boundary policy.
 
 ## Main Launch Pipelines
 
@@ -78,39 +86,68 @@ build grid -> count candidates -> prefix sum -> grow contact storage
 
 ```text
 each acoustic step:
-    active-jet velocity
-    -> [advection boundary only: build grids -> free surface -> density reinitialization -> viscous prior force]
-    -> density half step -> position half step -> pressure force
-    -> velocity step -> active-jet velocity -> position half step -> density half step
+    refresh moving boundaries and apply source constraints
+    -> [advection start: build grids -> free surface -> density reinitialization -> viscous prior force]
+    -> [other acoustic starts: check fluid displacement and include walls if the boundary moves]
+    -> density half step -> position half step -> check fluid displacement -> pressure force
+    -> velocity step -> apply constraints -> position half step -> check fluid displacement -> density half step
+    -> apply endpoint constraints -> collect hydraulic loads
 ```
 
-Before each density or pressure stage, the solver checks actual fluid/boundary displacement against the reference positions owned by `interaction/SPHNeighborhood`. It rebuilds the grids if those references are invalid or the maximum displacement exceeds half the search skin. A rebuild within an advection interval preserves density, viscous prior force, and the current advection phase.
+`FluidNeighborhood` owns both CUDA grids and the saved build positions.
+The first density half-step at an advection start uses the fresh grids
+directly. Each displacement check compares the relevant positions with their
+saved values. Invalid references, changed populations or displacement beyond
+half the search skin trigger a grid rebuild. A rebuild within an advection
+interval preserves density, viscous prior force and the current advection
+phase. During a rebuild, fluid and wall hash kernels mark nonfinite positions.
+The first sorted key detects such input before cell ranges are written.
+Fluid-state and boundary-kinematics reductions share the CPU diagnostic rules.
+[Shared SPH state](../../interaction/sphInteraction.h)
 
-Wall reaction uses atomic additions because many fluid particles may contribute to one virtual boundary point. Each fluid thread writes only its own density, pressure, prior force, and total force.
+Wall reaction uses atomic additions because many fluid particles can contribute to one virtual boundary point. Each fluid thread writes its own density, pressure, prior force, and total force. `launchCollectSPHHydraulicLoads()` clears one hydraulic wrench per LS body and accumulates its samples' world-frame forces and moments at the acoustic update. `launchComposeSPHLoads()` combines the cached hydraulic wrench with the saved non-fluid wrench. During GPU DEM force assembly, the same kernel captures the new base and writes the total. Hybrid downloads the boundary reaction force array and aggregates its owner loads on the host.
 
-Finite-duration jets initially create only a short upstream buffer. Later source layers append actual particles at common acoustic starts; device capacity growth preserves the already integrated prefix and uploads only new tail fields on the solver stream. The particle grid is resized and neighbor references invalidated before the new layer is used. Sources retain stable append-only membership, so layers from different sources can be interleaved in the global container.
+The solver keeps a compact acoustic-start snapshot of position, velocity, and density on the device. When observation needs an intermediate time, the solver copies those fields to the host and reconstructs the displayed state using the integrated acoustic endpoint. The leading integration state remains available for the next solver step.
 
-`launchApplySPHJetVelocity()` receives the stable `[begin, begin + count)` range of one currently eligible inlet layer and cannot modify unrelated particles. The kernel combines the source's timed activity with its short-pipe geometry, writes the `constrained` marker, and imposes velocity, reference density, zero equation-of-state pressure, and zero density rate while active. Density reinitialization and continuity integration skip marked particles. Constraint activity is evaluated at the acoustic start, after velocity integration at the midpoint, and at the endpoint; it is not frozen to one start-time decision for the whole interval. Released layers form a permanent prefix and are not visited by subsequent inlet launches. Once every source ends, the completion fast path suppresses later launches.
-
-Inlet openings affect only virtual-wall quadrature. The mask launcher uses the finite upstream buffer cylinder plus half-spacing clearance, setting volume to zero inside and restoring nominal volume outside. Changed samples have force, viscous prior force, and cached coupling torque cleared; the solver removes the old owner reaction before this launch and refreshes advection preparation when the mask changes. No signed-distance grid, triangle surface, or downstream jet path is altered. GPU/Hybrid update moving sample positions before evaluating the mask on the same solver stream; output uses a temporary host mask without changing device quadrature.
+A derived application may append fluid before a new acoustic interval.
+Device storage preserves the integrated prefix and uploads the new tail.
+The solver refreshes its grids and invalidates the neighbor reference
+before the new particles enter an interaction stage. The device constraint
+and effective wall volume hooks use the solver stream. Reporting a
+quadrature change triggers advection preparation. [SPH stage coordination](../../solver/README.md#sph-stage-coordination)
 
 ### Bond moments and runtime refresh
 
 `bondForceKernel` retains each Bond's force and Bond-point bending/torsion
 moment. Master/slave particle torques are local temporaries formed from endpoint
 moments and force lever arms, then atomically added to the particle torque
-arrays. The Bond device view contains no separate persistent master/slave torque
-arrays; the Bond-point moment must not be replaced by either particle torque.
+arrays. The Bond-point moment stays with the evaluated Bond response.
 Failed Bonds clear their retained force, moment, normal and elastic energies
-before returning without scattering a load.
+and contribute zero particle load.
 
-Explicit runtime reset/removal is coordinated by the solver, not a CUDA
-particle-erasure kernel. The solver synchronizes the accepted state to the host,
-compacts particles/remaps interactions there, and rebuilds/uploads device
-storage. Its infrequent history-preserving load refresh uses the CPU assembly
-path even for GPU/Hybrid execution. Ordinary subsequent CUDA integration,
-contact, and Bond kernels are unchanged. Rebuild device views after this
-operation rather than retaining pointers into old allocations.
+The solver coordinates runtime reset or removal. It synchronizes the accepted
+state to the host, compacts particles, remaps interactions, and uploads rebuilt
+device storage. The history-preserving load refresh runs on the host for GPU
+and Hybrid execution. Later integration, contact, and Bond steps resume on
+their configured backend. Rebuild device views to reference the current
+allocations after a reset or removal.
+
+## Thrust temporary storage
+
+`thrustTemporaryStorage.cuh` owns allocator-copy cleanup status for each host
+algorithm scope. Core scans, sorting and SPH reductions use its synchronous
+allocation mode. The desktop periodic-contact sorts use stream-ordered
+allocation with their existing `par_nosync` policy and CUDA-version fallback.
+Both modes keep the supplied stream and algorithm order.
+
+Allocation errors propagate through `checkCuda`. Deallocation records the first
+CUDA error through a nonthrowing allocator, preserving an active algorithm
+exception. After a successful Thrust return, `check()` reports a recorded cleanup
+error. Owners and allocator copies remain alive through the host call; queued
+stream-ordered frees retain CUDA stream ownership. The helper adds no device
+synchronization or context reset. `FunDEM.ThrustTemporaryStorage.GPU` checks
+normal output, cleanup failure reporting and exception preservation in both
+supported allocation modes.
 
 ## CUDA Error and Stream Rules
 

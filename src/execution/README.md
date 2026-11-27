@@ -11,11 +11,7 @@
 | `contactFunctions.h` | Evaluate normal, sliding, rolling, and torsional response with Coulomb limits |
 | `contactMaterialFunctions.h` | Resolve material-pair overrides, Hertz-Mindlin defaults, nodal damping and normal elastic energy identically on CPU/CUDA |
 | `bondFunctions.h` | Evaluate bond force/torque, stiffness, and BK mixed-mode fracture energy |
-| `sphFunctions.h` | Provide Wendland kernels, reference-impedance acoustic Riemann states, density/pressure updates, and fluid/wall interaction formulas |
-| `sphCouplingFunctions.h` | Sample prescribed boundary velocity differences without duplicating centripetal acceleration |
-| `sphJetFunctions.h` | Test whether a particle lies inside an upstream SPH jet pipe |
-| `sphSourceDiscretization.h` | Construct the regular cylindrical-source lattice |
-| `sphSpatialGridFunctions.h` | Share bounded periodic-cell queries without visiting an image cell twice |
+| `sphFunctions.h` | Provide WCSPH interaction formulas, boundary kinematics and periodic neighbor ranges |
 | `cpu/` | Apply host integration/force assembly and reusable occupied-cell fixed-radius point queries |
 | `cuda/` | Launch CUDA kernels that call these formulas |
 
@@ -37,7 +33,7 @@ Tangential damping is limited by projection onto the Coulomb disk: compute the t
 
 ## Layer Boundary
 
-The shared numerical formulas at the root of `execution/` consume mathematical values and do not own particle containers, histories, solver modes, or launch configuration. [`cpu/`](cpu/README.md) contains host container loops and temporary assembly storage; [`cuda/`](cuda/README.md) contains kernel launchers. Stateful SPH neighborhoods and boundary-coupling accumulators belong to `interaction/`. A typical call chain is:
+The shared formulas at the root of `execution/` operate on mathematical values. [`cpu/`](cpu/README.md) contains host container loops and temporary assembly storage. [`cuda/`](cuda/README.md) contains kernel launchers. The `interaction/` module owns histories, SPH neighborhoods, and boundary-coupling accumulators. Solver stages invoke these layers as follows.
 
 ```text
 solver stage
@@ -48,11 +44,21 @@ solver stage
 
 This boundary keeps the physical equation identical on CPU and GPU. Object methods may organize cached inputs and outputs, but shared equations belong in the root numerical headers. Backend helpers perform the stage requested by the solver; step ordering, simulation time, initialization, and snapshots remain in `solver/`.
 
+## Signed-Distance Sampling Domain
+
+`sampleLevelSetContact()` checks cell coordinates in floating point before
+converting them to integer indices. NaN, infinities, extreme coordinates,
+scaling overflow and degenerate grid dimensions return zero overlap and
+gradient before accessing samples. Interior and lower-boundary points retain
+their existing trilinear interpolation. Cell-domain bounds are half-open and
+exclude the final grid node. Shared host/CUDA regression cases exercise
+these boundaries with an eight-node grid.
+
 ## Contact Response Sequence
 
 1. Contact detection supplies point, unit normal, overlap, area, effective mass, and effective radius.
 2. Material IDs select one symmetric pair record. Two Boolean switches select the ordinary four-stiffness group and the four-dashpot group; both backends call `resolveContactResponse()`.
-3. For positive overlap, normal response retains the signed `k_n*overlap - c_n*v_n` value; its former zero-force truncation is commented out in the shared host/device function. `normalForceMagnitude` records its absolute value for friction, rotational resistance, and output. Nonpositive overlap still returns zero force and clears sliding history.
+3. For positive overlap, the linear normal response uses the signed `k_n*overlap - c_n*v_n`. `normalForceMagnitude` records its absolute value for friction, rotational resistance, and output. Nonpositive overlap returns zero force and clears sliding history.
 4. Sliding damping is projected onto the Coulomb disk together with the elastic spring force.
 5. Rolling and torsional responses use their own spring state, stiffness, friction coefficient, and lever arm.
 6. Force, torque, elastic energies, and updated history values return to the caller.
@@ -69,12 +75,12 @@ Degenerate contacts return zero response rather than creating non-finite values.
 The bulk material stores only Young's modulus, Poisson ratio, restitution and
 density. Hertz normal force uses both elastic compliances and `sqrt(R*overlap)`;
 Mindlin sliding stiffness uses both shear compliances. The normal dashpot uses
-the Hertz **tangent** stiffness, while the elastic normal potential is
-`(2/5)*Fn_elastic*overlap`, not the linear `(1/2)*k*overlap^2` expression.
+the Hertz **tangent** stiffness, and the elastic normal potential is
+`(2/5)*Fn_elastic*overlap`.
 These definitions follow the material-based Hertz/Mindlin and coefficient-of-restitution
 forms in the [LAMMPS granular model documentation](https://docs.lammps.org/pair_granular.html).
-Tangential history remains the existing displacement-history Mindlin no-slip
-approximation, not a full Mindlin-Deresiewicz partial-slip model.
+Tangential history uses the displacement-history Mindlin no-slip
+approximation.
 
 LS nodal detection already stores `m_node = m_pair*A_node/A_patch`.
 `nodalDampingWeight()` recovers the same area fraction without a second reduction
@@ -95,26 +101,25 @@ Bond formulas consume the current master/slave rigid-body copies, reference
 endpoint bases, equivalent length, four stiffnesses, and irreversible damage
 state. They calculate force, the bending/torsion moment at the Bond point,
 temporary endpoint moments, and four elastic-energy components. A Bond retains
-`force()` and the Bond-point `torque()`, not separate master/slave torque arrays.
-Host particle torques are derived by `masterTorque()` / `slaveTorque()` from the
-evaluated response and current owning particles; CUDA derives its endpoint
-torques locally and immediately scatters them to particle accumulators. Those
-particle torques include force lever arms and are not interchangeable with the
-Bond-point moment used by damage and section-stress calculations.
+`force()` and the Bond-point `torque()`. Host accessors `masterTorque()` and
+`slaveTorque()` derive particle torques from the evaluated response and the
+current owning particles. CUDA derives the particle torques locally and
+immediately scatters them to particle accumulators. Particle torques include
+force lever arms. Damage and section-stress calculations use the Bond-point
+moment.
 
 `fractureMode` selects unbreakable, brittle, or progressive-damage behavior.
 Strength initiation uses the undamaged trial response; the damage law then
 scales the accepted response. Damage is irreversible: a completely failed Bond
 cannot heal. The original normal, shear, bending and torsional stiffness inputs
-are retained separately from the EVM coefficients. Equivalent separation uses
-the Euclidean norm of the opening and shear energy-equivalent components; do
-not substitute the former normal-stiffness-weighted norm. The authoritative
-formula is `updateBondDamage()` in `bondFunctions.h`.
+are retained separately from the EVM coefficients. `updateBondDamage()` in
+`bondFunctions.h` computes equivalent separation as the Euclidean norm of the
+opening and shear energy-equivalent components.
 
 The CPU assembly helpers accept `preserveHistory` for a solver-requested
 runtime cache refresh: Contact spring values survive reevaluation and Bond
-force evaluation does not advance damage. This is a lifecycle operation, not a
-different contact or fracture model for ordinary time steps.
+force evaluation holds the current damage value. Ordinary time steps update
+both histories.
 
 ## WCSPH Sequence
 
@@ -129,19 +134,22 @@ The shared SPH formulas are split intentionally:
 - wall reaction from each fluid acceleration contribution;
 - acoustic/advection time-step limits.
 
-CPU loops and CUDA kernels compose these functions in the same order. The physical support remains `2h`, even when the neighbor search radius is enlarged with a displacement buffer. `interaction/SPHNeighborhood` tracks actual displacement so the solver can reuse the search structures across acoustic substeps while the buffer remains valid, rebuilding them earlier when needed.
+CPU loops and CUDA kernels compose these functions in the same order. The physical support remains `2h` while the search radius can include a displacement skin. The solver reuses the search while the maximum displacement stays within half the skin and rebuilds it as needed. The same per-particle diagnostic rules feed the host and CUDA reductions. [Shared SPH state](../interaction/sphInteraction.h)
 
-The optional `math::periodicDomain` in `SPHInteractionParameters` supplies
+The fluid advances with drift–kick–drift (DKD), and solid DEM uses kick–drift–kick (KDK). Each acoustic update aggregates virtual-wall reactions into one world-frame force and torque per LS body. The solver combines that hydraulic wrench with the current non-fluid wrench for each DEM step within the interval. CPU and Hybrid assemble rigid-body loads on the host. GPU assembles them on the device.
+
+The optional `math::periodicDomain` in `FluidInteractionParameters` supplies
 minimum-image separations for fluid and virtual-wall terms. Shared
-`sphSpatialGridFunctions.h` bounds periodic cell spans and avoids duplicate visits
+`sphFunctions.h` bounds periodic cell spans and avoids duplicate visits
 when a search skin spans an entire periodic direction. The solver validates the
-physical support requirement `4h < period`; these formulas neither wrap the
-retained particle coordinates nor create ghost particles. Solid DEM periodic
-contacts are a separate application-level policy.
+physical support requirement `4h < period`. Fluid coordinates remain continuous
+and interactions use periodic images of existing particles. Solid DEM periodic
+contacts follow their own application-level policy.
 
-Finite-duration jets reuse the host/device pipe-membership predicate from `sphJetFunctions.h`. The solver owns a bounded upstream buffer, scheduled layer births, stable emitted-particle indices, and source completion; the execution formula owns no source clock. New layers are appended only at common acoustic starts, with timing quantized upward by at most one DEM step and insertion positions adjusted for that delay. Device-tail initialization preserves existing fluid fields and runs on the solver stream. The inlet imposes velocity and reference density before optional advection preparation and again after velocity integration. Outlet release advances a permanent released-layer prefix, so returning particles are not constrained again. Once all sources end, the completion fast path stops source work.
-
-`isInsideSPHJetOpening` defines a separate virtual-wall mask: the finite upstream buffer cylinder expanded by half a particle spacing. Samples there use zero volume and cleared wall loads; samples that move out regain nominal volume. This is not an LS-grid or triangle edit. Changed quadrature requires a fresh viscous-prior-force preparation after the old owner hydraulic load has been removed. The same predicate drives CPU and CUDA, while observation applies it only to a reversible host view.
+Derived applications can append fluid, prescribe selected fluid fields, and
+change effective wall volumes through the solver's stage hooks. The core
+continues to own acoustic-stage ordering, search invalidation, and
+hydraulic-wrench assembly. [SPH stage coordination](../solver/README.md#sph-stage-coordination)
 
 ## Review Checklist for a New Formula
 
