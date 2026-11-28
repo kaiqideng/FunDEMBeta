@@ -129,7 +129,10 @@ protected:
     /** Returns memory allocated by LS device containers. */
     double systemDeviceMemoryGB() const noexcept override;
 
-    /** Adds user-defined LSParticle loads after all built-in force assembly. */
+    /** Adds user-defined LSParticle loads after built-in force assembly.
+     * SPHDEM also evaluates this hook after refreshing the hydraulic load at an acoustic boundary.
+     * Compute loads from the supplied state without advancing history here.
+     */
     virtual void addLSParticleExternalForceAndTorque(LSParticleContainer::host_container_type&) {}
     /** Optional frontend kinematics at the force-evaluation pose, before host LS contact detection. */
     virtual void beforeLSParticleContactDetection(cpu::mode) {}

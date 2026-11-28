@@ -7,7 +7,6 @@
 #include "execution/motionIntegration.h"
 #include "execution/sphFunctions.h"
 
-#include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
 #include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -231,8 +230,8 @@ __global__ void accumulateVirtualParticleKinematicsKernel(virtualParticle::devic
     const math::Real inverseMass = prescribedOwners && prescribedOwners[ownerIndex] != 0 ? 0.0 : LSParticles.inverseMass_[ownerIndex];
     if (inverseMass <= 0.0 && timeStep > 0.0)
     {
-        const math::Vec3 velocity = LSParticles.velocity_[ownerIndex] + math::cross(LSParticles.angularVelocity_[ownerIndex],
-                                                                                    math::rotateUnit(LSParticles.orientation_[ownerIndex], virtualParticles.localPosition_[virtualParticleIndex]));
+        const math::Vec3 leverArm = math::rotateUnit(LSParticles.orientation_[ownerIndex], virtualParticles.localPosition_[virtualParticleIndex]);
+        const math::Vec3 velocity = execution::calculateVirtualParticleVelocity(LSParticles.velocity_[ownerIndex], LSParticles.angularVelocity_[ownerIndex], leverArm);
         execution::accumulatePrescribedSPHKinematics(virtualParticles.velocity_[virtualParticleIndex],
                                                      virtualParticles.acceleration_[virtualParticleIndex],
                                                      virtualParticles.previousKinematicsVelocity_[virtualParticleIndex],
@@ -260,14 +259,15 @@ __global__ void resetVirtualParticleKinematicsReferenceKernel(virtualParticle::d
     if (index >= virtualParticles.size_)
         return;
     const int owner = virtualParticles.ownerLSParticleIndex_[index];
+    const math::Vec3 leverArm = math::rotateUnit(LSParticles.orientation_[owner], virtualParticles.localPosition_[index]);
     virtualParticles.previousKinematicsVelocity_[index] =
-        LSParticles.velocity_[owner] + math::cross(LSParticles.angularVelocity_[owner], math::rotateUnit(LSParticles.orientation_[owner], virtualParticles.localPosition_[index]));
+        execution::calculateVirtualParticleVelocity(LSParticles.velocity_[owner], LSParticles.angularVelocity_[owner], leverArm);
 }
 
 __global__ void prepareVirtualParticleKinematicsKernel(virtualParticle::device_type virtualParticles,
                                                        ConstLSParticleDeviceView LSParticles,
                                                        math::Vec3 gravity,
-                                                       int sampleCount,
+                                                       int completedDEMSteps,
                                                        const unsigned char* prescribedOwners)
 {
     const int virtualParticleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -282,11 +282,11 @@ __global__ void prepareVirtualParticleKinematicsKernel(virtualParticle::device_t
                                                          virtualParticles.localNormal_[virtualParticleIndex],
                                                          LSParticles.position_[ownerIndex],
                                                          LSParticles.orientation_[ownerIndex]);
-    if (sampleCount > 0)
+    if (completedDEMSteps > 0)
     {
-        const math::Real inverseSampleCount = 1.0 / math::Real(sampleCount);
-        virtualParticles.velocity_[virtualParticleIndex] *= inverseSampleCount;
-        virtualParticles.acceleration_[virtualParticleIndex] *= inverseSampleCount;
+        const math::Real inverseCompletedDEMSteps = 1.0 / math::Real(completedDEMSteps);
+        virtualParticles.velocity_[virtualParticleIndex] *= inverseCompletedDEMSteps;
+        virtualParticles.acceleration_[virtualParticleIndex] *= inverseCompletedDEMSteps;
     }
     else
     {
@@ -309,19 +309,19 @@ __global__ void prepareVirtualParticleKinematicsKernel(virtualParticle::device_t
 }
 
 __global__ void collectSPHHydraulicLoadsKernel(Wrench* hydraulicLoads,
-                                               const int* sampleOwners,
-                                               const math::Vec3* sampleLocalPositions,
-                                               const math::Vec3* sampleForces,
+                                               const int* virtualParticleOwners,
+                                               const math::Vec3* virtualParticleLocalPositions,
+                                               const math::Vec3* virtualParticleForces,
                                                const math::Quaternion* ownerOrientations,
-                                               int sampleCount)
+                                               int virtualParticleCount)
 {
-    const int sample = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (sample >= sampleCount)
+    const int virtualParticleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (virtualParticleIndex >= virtualParticleCount)
         return;
 
-    const int owner = sampleOwners[sample];
-    const auto force = sampleForces[sample];
-    const auto arm = math::rotateUnit(ownerOrientations[owner], sampleLocalPositions[sample]);
+    const int owner = virtualParticleOwners[virtualParticleIndex];
+    const auto force = virtualParticleForces[virtualParticleIndex];
+    const auto arm = math::rotateUnit(ownerOrientations[owner], virtualParticleLocalPositions[virtualParticleIndex]);
     auto& hydraulic = hydraulicLoads[owner];
     detail::atomicAddVec3(&hydraulic.force_, 0, force);
     detail::atomicAddVec3(&hydraulic.torque_, 0, math::cross(arm, force));
@@ -636,11 +636,11 @@ void launchResetVirtualParticleKinematicsReference(virtualParticleContainer& vir
     host_device_detail::checkCuda(cudaGetLastError(), "resetVirtualParticleKinematicsReferenceKernel launch");
 }
 
-void launchPrepareVirtualParticleKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const math::Vec3& gravity, int sampleCount, cudaStream_t stream, const unsigned char* prescribedOwners)
+void launchPrepareVirtualParticleKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const math::Vec3& gravity, int completedDEMSteps, cudaStream_t stream, const unsigned char* prescribedOwners)
 {
-    if (sampleCount < 0)
+    if (completedDEMSteps < 0)
     {
-        throw std::invalid_argument("The virtual-particle kinematics sample count must not be negative.");
+        throw std::invalid_argument("The completed DEM step count for virtual-particle kinematics must be nonnegative.");
     }
     const int count = static_cast<int>(virtualParticles.deviceSize());
     if (count <= 0)
@@ -650,7 +650,7 @@ void launchPrepareVirtualParticleKinematics(virtualParticleContainer& virtualPar
     prepareVirtualParticleKinematicsKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(virtualParticles),
                                                                                         makeLSParticleDeviceView(LSParticles),
                                                                                         gravity,
-                                                                                        sampleCount,
+                                                                                        completedDEMSteps,
                                                                                         prescribedOwners);
     host_device_detail::checkCuda(cudaGetLastError(), "prepareVirtualParticleKinematicsKernel launch");
 }

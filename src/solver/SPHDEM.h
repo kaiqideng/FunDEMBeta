@@ -43,9 +43,11 @@ public:
     SPHDEM(executionMode mode, int device = 0);
     ~SPHDEM() override;
 
-    /** Returns integration storage; use observeCurrentState() for a common-time view between acoustic endpoints. */
+    /** Returns integration storage. Use observeCurrentState() at a synchronized acoustic endpoint. */
     const SPHParticleContainer& SPHParticles() const noexcept { return fluid_.particles_; }
     const virtualParticleContainer& virtualParticles() const noexcept { return virtualParticles_; }
+    /** Returns the solid steps needed to reach the active acoustic endpoint. */
+    int stepsUntilSynchronized() const noexcept override;
 
     /** Appends one valid SPH particle after uniform fluid properties are set. */
     int addSPHParticle(const SPHParticle& value);
@@ -53,9 +55,9 @@ public:
     int addSPHParticles(std::vector<SPHParticle> values);
     /** Appends a cell-centered rectangular lattice of SPH particles. */
     int addSPHBlock(const Vec3& blockMinimum, const int3& particleCount, const Vec3& initialVelocity = Vec3::zero());
-    /** Removes LS owners and their samples, preserving surviving local quadrature and remapping ownership. */
+    /** Removes LS owners and their virtual particles, preserving surviving local quadrature and remapping ownership. */
     std::vector<int> removeLSParticles(const std::vector<int>& indices) override;
-    /** Pure represented-time capture; may share an existing output observation. */
+    /** Captures the synchronized endpoint and can share an existing output observation. */
     SPHContinuationState captureContinuationState();
     /** Restores fluid particle fields into a fresh solver at elapsed time zero. */
     void restoreContinuationState(const SPHContinuationState& value);
@@ -87,7 +89,7 @@ protected:
     void commitDeferredStateForMutation() override;
     void initializeRuntimeState() override;
     SPHParticleContainer& mutableSPHParticles() noexcept { return fluid_.particles_; }
-    virtualParticleContainer& mutableSPHBoundarySamples() noexcept { return virtualParticles_; }
+    virtualParticleContainer& mutableVirtualParticles() noexcept { return virtualParticles_; }
     /** May append host particles and shorten the next interval to 1..plannedSteps.
      * Preserve the existing particle prefix. Seed at least one fluid particle before initialization when LS boundaries are present.
      * The solver uploads the appended tail and refreshes its searches.
@@ -99,7 +101,7 @@ protected:
     virtual void applySPHParticleConstraints(Real /*representedTime*/, bool /*acceptedStart*/, cpu::mode) {}
     virtual void applySPHParticleConstraints(Real /*representedTime*/, bool /*acceptedStart*/, gpu::mode, cudaStream_t) {}
     /** Updates sampled boundary quadrature and reports a change.
-     * Host initialization follows sample preparation. Host observations use initializing=false.
+     * Host initialization follows virtual-particle preparation. Host observations use initializing=false.
      */
     virtual bool updateSPHBoundary(bool /*initializing*/, cpu::mode) { return false; }
     virtual bool updateSPHBoundary(gpu::mode, cudaStream_t) { return false; }
@@ -127,8 +129,8 @@ protected:
     virtual void beforeLSParticleDrift(cpu::mode) {}
     /** Prepares device prescribed motion before the leading fluid interval is evaluated. */
     virtual void beforeLSParticleDrift(gpu::mode, cudaStream_t) {}
-    /** Apply load-dependent forces and constraints after combining the base and hydraulic loads.
-     * The inherited addLSParticleExternalForceAndTorque hook supplies additive loads to the base.
+    /** Apply load-dependent operations, such as damping or constraints, after adding external
+     * loads to the composed Contact/Bond and hydraulic loads.
      */
     virtual void finalizeLSParticleLoads(cpu::mode) {}
     virtual void finalizeLSParticleLoads(gpu::mode, cudaStream_t) {}
@@ -136,11 +138,11 @@ protected:
     void advanceGPU(Real timeStep) override;
     /** Advances one SPH-device/LS-host multirate step. */
     void advanceHybrid(Real timeStep) override;
-    /** Exposes dense, current-time fluid output without changing the leading interval. */
+    /** Exposes synchronized fluid and wall output at an acoustic endpoint. */
     void beginOutputSnapshot() override;
-    /** Restores leading host buffers after output without changing the integration. */
+    /** Restores host integration buffers after output. */
     void endOutputSnapshot() override;
-    /** Retains a synchronized host view while preserving the leading interval for continuation. */
+    /** Retains synchronized endpoint output for the caller of solve(). */
     void beginSolveCompletionSnapshot() override;
     /** Exposes current-time fluid/boundary state and copies inherited LS storage. */
     void copySystemDeviceToHost(cudaStream_t stream) override;
@@ -150,7 +152,7 @@ protected:
     double systemDeviceMemoryGB() const noexcept override;
     /** Invalidates cached multirate phase and deferred fluid state. */
     void invalidateDeferredState() noexcept override;
-    /** Enables restoration of a valid deferred SPH continuation. */
+    /** Restores the host integration buffers before resuming. */
     void resumeContinuation() noexcept override;
 
 private:
@@ -183,19 +185,6 @@ private:
         FluidProperties properties_;
     };
 
-    /** Fluid fields needed to reconstruct a DEM-time point inside an acoustic interval. */
-    struct IntervalStartSample {
-        Vec3 position_;
-        Vec3 velocity_;
-        Real density_;
-
-        struct positionField { inline static constexpr auto member = &IntervalStartSample::position_; };
-        struct velocityField { inline static constexpr auto member = &IntervalStartSample::velocity_; };
-        struct densityField { inline static constexpr auto member = &IntervalStartSample::density_; };
-        using DeviceLayout = deviceLayout<positionField, velocityField, densityField>;
-    };
-    using IntervalStartStorage = hostAoSDeviceSoA<IntervalStartSample, IntervalStartSample::DeviceLayout>;
-
     /** One stability limit and its integer-quantized integration interval. */
     struct TimeInterval {
         Real limit_{0.0};    ///< Unquantized stability limit.
@@ -205,21 +194,22 @@ private:
 
     /** Mutable multirate integration, stability, and neighborhood state. */
     struct StepState {
-        IntervalStartStorage intervalStart_; ///< Acoustic-start position, velocity and density.
         TimeInterval acoustic_;       ///< Acoustic stability and DEM-step quantization.
         TimeInterval advection_;      ///< Advection stability and acoustic-step quantization.
-        FluidStateStatistics statistics_;  ///< Latest backend-independent fluid extrema.
+        Real maximumFluidVelocity_{0.0};     ///< Latest fluid speed bound.
+        Real maximumFluidAcceleration_{0.0}; ///< Latest fluid acceleration bound.
         Real neighborSearchRadius_{0.0}; ///< Radius valid for the current neighborhood.
         Real timeInAdvectionStep_{0.0};  ///< Represented time since the last grid rebuild.
         int couplingDEMSteps_{0};        ///< Length of the current leading interval, independent of the next acoustic plan.
-        int completedDEMSteps_{0};       ///< Completed solid substeps and their complete left-endpoint kinematic samples.
+        int completedDEMSteps_{0};       ///< Completed solid substeps and their complete left-endpoint kinematics.
 
-        /** Reset the clocks and counters while retaining the acoustic-start storage. */
+        /** Resets the clocks and counters. */
         void resetProgress() noexcept
         {
             acoustic_ = {};
             advection_ = {};
-            statistics_ = {};
+            maximumFluidVelocity_ = 0.0;
+            maximumFluidAcceleration_ = 0.0;
             neighborSearchRadius_ = 0.0;
             timeInAdvectionStep_ = 0.0;
             couplingDEMSteps_ = 0;
@@ -241,7 +231,7 @@ private:
 
     enum class SnapshotUse { None, Observation, Retained };
 
-    /** Leading states saved while the host exposes a current-time observation. */
+    /** Host integration buffers retained while exposing a synchronized endpoint. */
     struct OutputSnapshot {
         SPHParticleContainer::host_container_type SPHParticles_;
         virtualParticleContainer::host_container_type virtualParticles_;
@@ -249,7 +239,7 @@ private:
     };
     bool initialSPHStateRestored_{false}; ///< Skip fresh-fluid resets during the first restored initialization.
 
-    /** Retains accepted owner-local boundary samples, appends new owners, and refreshes shared SPH state. */
+    /** Retains accepted owner-local virtual particles, appends new owners, and refreshes shared SPH state. */
     void initializeSPHState();
     /** Creates host neighborhoods and initializes host fluid state. */
     void initializeSPH(cpu::mode);
@@ -259,11 +249,15 @@ private:
     void assembleForceAndTorque(Real historyTimeStep, cpu::mode);
     /** Completes one device SPH and LS force assembly. */
     void assembleForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_t stream);
-    /** Saves leading endpoint host buffers and exposes a dense synchronized view. */
+    /** Composes LS loads, optionally saving the newly assembled Contact/Bond loads. */
+    void applyLSParticleLoads(cpu::mode, bool captureBase);
+    /** Device counterpart, including external loads and finalization. */
+    void applyLSParticleLoads(gpu::mode, cudaStream_t stream, bool captureBase);
+    /** Saves host integration buffers and exposes a synchronized endpoint view. */
     void captureSPHState(cudaStream_t stream, SnapshotUse use);
-    /** Restores leading host buffers; no force, history, or device state is changed. */
+    /** Restores host integration buffers without updating the device. */
     void restoreSPHState() noexcept;
-    /** Computes a complete leading acoustic interval and replaces only the held hydraulic load. */
+    /** Computes a leading acoustic interval and assembles the total load for its first solid kick. */
     void beginSPHInterval(cudaStream_t stream);
     void requireCompletedSPHStep() const;
     /** Allocates and uploads device fluid and boundary dependencies. */
@@ -303,7 +297,7 @@ private:
     /** Quantizes an acoustic limit to an integer multiple of the DEM step. */
     void setSPHAcousticTimeStepFromLimit(Real maximumTimeStep);
     Fluid fluid_;
-    virtualParticleContainer virtualParticles_;             ///< Persistent owner-local LS boundary samples, ordered by owner.
+    virtualParticleContainer virtualParticles_;             ///< Persistent owner-local LS virtual particles, ordered by owner.
     FluidNeighborhood neighborhood_;                       ///< CPU lists, CUDA grids and search reference positions.
     std::vector<SPHParticleVTUField> SPHParticleVTUFields_; ///< Optional SPH output fields.
     virtualParticleCoupling virtualParticleCoupling_;       ///< Host aggregation by LS owner.

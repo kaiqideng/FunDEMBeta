@@ -26,10 +26,10 @@
 | `FunDEM.Fiber` | `FiberTest.cpp` | Eleven-sphere bonded cantilever with one fixed end, zero gravity, a ramped 100 kN endpoint load, 0.001 global damping, and a `1e-9 m/s` maximum particle-speed limit |
 | `FunDEM.Math` | `MathTest.cu` | Vectors, matrices, quaternions, and host/device mathematical consistency |
 | `FunDEM.HostAoSDeviceSoA` | `HostAoSDeviceSoATest.cu` | Device layout, field access, size/copy semantics, and suffix append preserving an evolving Device prefix across growth |
-| `FunDEM.SPHState.CPU` | `SPHCPUStateTest.cpp` | CPU SPH neighborhoods, leading multirate state, current-time output, continuation, and stability limits |
-| `FunDEM.SPHCoupling` | `SPHCouplingTest.cpp` | Held hydraulic force and world torque, DKD/KDK momentum budgets, base-load retention, wall motion history across observations, dense output, runtime boundary sampling, and split continuation on CPU/GPU/Hybrid |
+| `FunDEM.SPHState.CPU` | `SPHCPUStateTest.cpp` | CPU SPH neighborhoods, synchronized output and continuation, and stability limits |
+| `FunDEM.SPHCoupling` | `SPHCouplingTest.cpp` | Held hydraulic force and world torque, DKD/KDK momentum budgets, base-load retention, wall motion history across synchronized observations, runtime boundary sampling, and fixed-schedule continuation on CPU/GPU/Hybrid |
 | `FunDEM.SPHRobustness` | `SPHRobustnessTest.cpp` | Invalid computed-density diagnostics, search-skin expiry, safe source discretization, and integer-aligned acoustic-step limits |
-| `FunDEM.SPHState` | `SPHStateTest.cu` | Hybrid CUDA SPH kernels, leading multirate state, output snapshots, host/device consistency, and CPU/Hybrid numerical agreement |
+| `FunDEM.SPHState` | `SPHStateTest.cu` | Hybrid CUDA SPH kernels, synchronized output, host/device consistency, and CPU/Hybrid numerical agreement |
 | `FunDEM.SPHRobustness.GPU` | `SPHRobustnessTest.cu` | Device displacement guards, CPU/GPU invalid-density diagnostics, and approaching-pair recovery during a reused advection interval in GPU/Hybrid modes |
 
 ## Key Rules
@@ -154,7 +154,7 @@ ctest --test-dir build -L cuda --output-on-failure
 | CPU-only | Physics and contact formulas, material pairs, point-grid search, ownership, LS geometry/primitives, CPU SPH state, coupling, and robustness, fiber integration | None |
 | CUDA-enabled | All C++ tests; guarded C++ fixtures also exercise available GPU/Hybrid paths | Math device parity, container round trips, contact-pair response parity, Hybrid SPH state, device search/density robustness |
 
-`FunDEM.Physics` includes small system-level checks such as backend tags, ownership rejection, geometry-driven contact-family selection, explicit pair response, wall acceleration, CPU parallel assembly, and fluid-wall reaction conservation in every available execution mode. `FunDEM.MaterialPair` verifies that disabling either group retains its values, explicit zero differs from a default, and LS stiffness configuration does not depend on a switch. `FunDEM.ContactPairResponse` independently checks the analytic Hertz–Mindlin formulas, normal-energy derivative, and conservation of pair damping under LS surface-node weighting. `FunDEM.ContactMaterial.GPU` compares the shared constitutive response and particle loads against CPU evaluation, including the two group switches and zero-spring damping. `FunDEM.SPHState.CPU` verifies that output cadence and split solves do not change CPU SPH state. The CUDA SPH state test compares host and Hybrid results. `FunDEM.SPHCoupling` also checks that zero-duration sampling and intermediate observation preserve the prescribed wall velocity history used for the next acceleration sample.
+`FunDEM.Physics` includes small system-level checks such as backend tags, ownership rejection, geometry-driven contact-family selection, explicit pair response, wall acceleration, CPU parallel assembly, and fluid-wall reaction conservation in every available execution mode. `FunDEM.MaterialPair` verifies that disabling either group retains its values, explicit zero differs from a default, and LS stiffness configuration does not depend on a switch. `FunDEM.ContactPairResponse` independently checks the analytic Hertz–Mindlin formulas, normal-energy derivative, and conservation of pair damping under LS surface-node weighting. `FunDEM.ContactMaterial.GPU` compares the shared constitutive response and particle loads against CPU evaluation, including the two group switches and zero-spring damping. `FunDEM.SPHState.CPU` verifies synchronized host observations. The CUDA SPH state test compares host and Hybrid results under the same schedule. `FunDEM.SPHCoupling` also checks that zero-duration sampling and synchronized observation preserve the prescribed wall velocity sample for the next acceleration calculation. Comparisons of continued trajectories use the same acoustic cut schedule.
 
 ### LS CUDA search consistency
 
@@ -253,9 +253,9 @@ ctest --test-dir build -R '^FunDEM[.]DeviceHandoff$' --output-on-failure
 
 The existing RuntimeParticleMutation, SPHState, SPHRobustness and
 SPHCoupling checks remain relevant to retained state and virtual-boundary
-samples. SPH control changes retain the represented-time commit and physical
-boundary/coupling refresh; unchanged SPH continuation preserves its acoustic
-phase.
+samples. SPH control changes refresh the boundary and coupling after a
+synchronized edit. In-process continuation from a synchronized endpoint
+retains accepted loads, search references and advection progress.
 
 
 `fundem_surface_node_mapping_test` / `FunDEM.SurfaceNodeMapping` checks the

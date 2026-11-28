@@ -57,6 +57,18 @@ FUNDEM_MATH_HD inline Real wendlandKernel3D(Real distance, Real smoothingLength)
     return wendlandKernelNormalization3D(smoothingLength) * factor * factor * factor * factor * (2.0 * normalizedDistance + 1.0);
 }
 
+namespace detail
+{
+
+/** Returns the factor multiplying the separation inside Wendland C2 support. */
+FUNDEM_MATH_HD inline Real wendlandKernelGradientScale3D(Real normalizedDistance, Real smoothingLength) noexcept
+{
+    const Real factor = 1.0 - 0.5 * normalizedDistance;
+    return -5.0 * wendlandKernelNormalization3D(smoothingLength) * factor * factor * factor / (smoothingLength * smoothingLength);
+}
+
+} // namespace detail
+
 /** Evaluates the particle-position gradient of the Wendland C2 kernel. */
 FUNDEM_MATH_HD inline Vec3 wendlandKernelGradient3D(const Vec3& separation, Real smoothingLength) noexcept
 {
@@ -71,9 +83,7 @@ FUNDEM_MATH_HD inline Vec3 wendlandKernelGradient3D(const Vec3& separation, Real
     {
         return Vec3::zero();
     }
-    const Real factor = 1.0 - 0.5 * normalizedDistance;
-    const Real gradientScale = -5.0 * wendlandKernelNormalization3D(smoothingLength) * factor * factor * factor / (smoothingLength * smoothingLength);
-    return gradientScale * separation;
+    return detail::wendlandKernelGradientScale3D(normalizedDistance, smoothingLength) * separation;
 }
 
 /** Sums the kernel over an infinite-lattice stencil truncated by compact support. */
@@ -217,8 +227,7 @@ FUNDEM_MATH_HD inline SPHInteractionGeometry makeSPHInteractionGeometry(const Ve
 
     const Real distance = math::detail::sqrt(distanceSquared);
     const Real normalizedDistance = distance / smoothingLength;
-    const Real kernelFactor = 1.0 - 0.5 * normalizedDistance;
-    const Real kernelGradientScale = -5.0 * wendlandKernelNormalization3D(smoothingLength) * kernelFactor * kernelFactor * kernelFactor / (smoothingLength * smoothingLength);
+    const Real kernelGradientScale = wendlandKernelGradientScale3D(normalizedDistance, smoothingLength);
     return {separation / distance, kernelGradientScale * separation, distance, kernelGradientScale, true};
 }
 
@@ -344,7 +353,7 @@ FUNDEM_MATH_HD inline Real calculateFluidDensityRate(const Vec3& position,
     return computeDensityRateContribution(nonZeroDensity(rawDensity), neighborVolume, velocity, interfaceVelocity, geometry.kernelGradient_);
 }
 
-/** Computes the one-sided Riemann pressure acceleration from a moving wall sample. */
+/** Computes the one-sided Riemann pressure acceleration from a moving virtual particle. */
 FUNDEM_MATH_HD inline Vec3 calculateWallPressureAcceleration(const Vec3& position,
                                                              const Vec3& velocity,
                                                              Real rawDensity,
@@ -450,7 +459,7 @@ FUNDEM_MATH_HD inline void integrateDensityAndPressure(Real& density, Real& pres
     pressure = computePressureFromDensity(density, referenceDensity, soundSpeed);
 }
 
-/** Transforms one boundary sample's local position and normal into world space. */
+/** Transforms one virtual particle's local position and normal into world space. */
 FUNDEM_MATH_HD inline void calculateVirtualParticlePositionAndNormal(Vec3& position,
                                                                      Vec3& normal,
                                                                      const Vec3& localPosition,
@@ -462,7 +471,13 @@ FUNDEM_MATH_HD inline void calculateVirtualParticlePositionAndNormal(Vec3& posit
     normal = math::rotateUnit(ownerOrientation, localNormal);
 }
 
-/** Accumulates boundary-sample kinematics implied by one owner rigid body. */
+/** Returns the world velocity of a virtual particle at the given world lever arm. */
+FUNDEM_MATH_HD inline Vec3 calculateVirtualParticleVelocity(const Vec3& ownerVelocity, const Vec3& ownerAngularVelocity, const Vec3& leverArm) noexcept
+{
+    return ownerVelocity + math::cross(ownerAngularVelocity, leverArm);
+}
+
+/** Accumulates virtual-particle kinematics implied by one owner rigid body. */
 FUNDEM_MATH_HD inline void accumulateVirtualParticleVelocityAndAcceleration(Vec3& velocity,
                                                                             Vec3& acceleration,
                                                                             const Vec3& localPosition,
@@ -477,7 +492,7 @@ FUNDEM_MATH_HD inline void accumulateVirtualParticleVelocityAndAcceleration(Vec3
                                                                             const Vec3& gravity = Vec3{0.0, 0.0, -9.81}) noexcept
 {
     const Vec3 leverArm = math::rotateUnit(ownerOrientation, localPosition);
-    velocity += ownerVelocity + math::cross(ownerAngularVelocity, leverArm);
+    velocity += calculateVirtualParticleVelocity(ownerVelocity, ownerAngularVelocity, leverArm);
     acceleration += math::cross(ownerAngularVelocity, math::cross(ownerAngularVelocity, leverArm));
     if (ownerInverseMass <= 0.0)
     {

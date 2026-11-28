@@ -105,9 +105,21 @@ The first sorted key detects such input before cell ranges are written.
 Fluid-state and boundary-kinematics reductions share the CPU diagnostic rules.
 [Shared SPH state](../../interaction/sphInteraction.h)
 
-Wall reaction uses atomic additions because many fluid particles can contribute to one virtual boundary point. Each fluid thread writes its own density, pressure, prior force, and total force. `launchCollectSPHHydraulicLoads()` clears one hydraulic wrench per LS body and accumulates its samples' world-frame forces and moments at the acoustic update. `launchComposeSPHLoads()` combines the cached hydraulic wrench with the saved non-fluid wrench. During GPU DEM force assembly, the same kernel captures the new base and writes the total. Hybrid downloads the boundary reaction force array and aggregates its owner loads on the host.
+Wall reaction uses atomic additions because many fluid particles can
+contribute to one virtual boundary point. Each fluid thread writes its own
+density, pressure, prior force and total force. `launchCollectSPHHydraulicLoads()`
+clears the per-body hydraulic wrench and accumulates its samples' world-frame
+forces and moments at the acoustic update. `launchComposeSPHLoads()` combines
+that wrench with the saved Contact and Bond loads. Ordinary GPU force assembly
+captures those mechanical loads before composition. The external-load hook and
+finalizer run on the same stream after composition, including at an acoustic
+refresh. Hybrid downloads the boundary reaction force array and aggregates its
+owner loads on the host.
 
-The solver keeps a compact acoustic-start snapshot of position, velocity, and density on the device. When observation needs an intermediate time, the solver copies those fields to the host and reconstructs the displayed state using the integrated acoustic endpoint. The leading integration state remains available for the next solver step.
+A current-state observation copies the integrated fluid endpoint to the
+host after the solid clock reaches the same time. The caller supplies known
+synchronization boundaries before an acoustic interval starts. Only the
+existing fluid and wall state participates in the observation transfer.
 
 A derived application may append fluid before a new acoustic interval.
 Device storage preserves the integrated prefix and uploads the new tail.

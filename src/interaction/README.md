@@ -314,35 +314,59 @@ changed populations or excessive displacement rebuild the active search and
 capture fresh references. A search-only rebuild preserves density, viscous
 prior force and the advection phase. Physical kernel support remains `2h`.
 
-[`sphInteraction.h`](sphInteraction.h) defines backend-independent `FluidStateStatistics`, `BoundaryMotionStatistics` and `FluidInteractionParameters` in `fundem`. Reductions return fluid or boundary extrema; the solver retains the latest fluid statistics for time-step and search-buffer calculation. `FluidInteractionParameters` holds immutable values for one stage, constructed from current uniform properties, gravity and the optional periodic domain. Physical configuration remains in `SPHDEM` rather than being duplicated in cached stage parameters. Shared equations live in `execution/sphFunctions.h`.
+[`sphInteraction.h`](sphInteraction.h) defines backend-independent `FluidStateStatistics`, `BoundaryMotionStatistics` and `FluidInteractionParameters` in `fundem`. Reductions return fluid or boundary extrema. The solver validates the density bounds and nonfinite-state count immediately and retains maximum fluid speed and acceleration for time-step and search-buffer calculation. `FluidInteractionParameters` holds immutable values for one stage, constructed from current uniform properties, gravity and the optional periodic domain. Physical configuration remains in `SPHDEM` rather than being duplicated in cached stage parameters. Shared equations live in `execution/sphFunctions.h`.
 
 With an enabled SPH periodic domain, CPU and CUDA neighbor stages use
-minimum-image separations for both fluid and virtual-wall samples, including
+minimum-image separations for both fluid and virtual particles, including
 free-surface classification, density reset/rate, pressure and viscosity.
 Periodic grid queries visit each cell at most once even when the search skin
-covers an entire axis; every physical particle/sample keeps its original index
+covers an entire axis; every fluid or virtual particle keeps its original index
 and mass/volume. Wall reaction is accumulated to the original LS owner with
 its physical local torque arm, not a period-length image displacement.
 Default-disabled domains preserve ordinary nonperiodic searches. Device grid
 and interaction launchers receive the caller's `cudaStream_t` explicitly.
 
-Boundary samples stay grouped by LS owner as solids enter or leave. The host coupling reduces sample reactions over contiguous owner ranges in sample order. In GPU mode, CUDA accumulates force and torque directly into the corresponding owners. Both paths use the sample's moment arm about its owner to compute world torque. Each `LSBoundaryLoads` stores two `Wrench` values, one for the base force and torque and one for the hydraulic reaction.
+Virtual particles stay grouped by LS owner as solids enter or leave. The host
+coupling reduces reactions over contiguous owner ranges in virtual-particle
+order. The device path accumulates force and torque directly on each owner.
+Both paths use the virtual particle's moment arm about its owner to compute
+world torque. Each `LSBoundaryLoads` stores two `Wrench` values, one for the Contact/Bond force and torque and one for the hydraulic reaction.
 
-CPU and Hybrid allocate the per-sample velocity and acceleration sums
-when the first moving-boundary sample is taken after initialization.
+CPU and Hybrid allocate velocity and acceleration sums for each virtual
+particle on the first moving-boundary DEM step after initialization.
 Instantaneous preparation, stationary boundaries and the GPU host mirror
-use the sample geometry and fields directly. The host sums retain their
+use the virtual particle geometry and fields directly. The host sums retain their
 storage between acoustic intervals and clear their values after use.
 Topology initialization releases that storage. The per-owner load cache
 has an independent lifetime.
 
-At the start of an acoustic interval, `SPHDEM` refreshes moving sample positions and normals from their owners' poses. It uses averaged velocity and acceleration from the preceding solid steps, or instantaneous kinematics at startup. It advances SPH with DKD, collects its reaction, and composes that reaction with the accepted base load before the first DEM half kick. Both halves of each DEM KDK step use the same hydraulic wrench throughout that acoustic interval.
+At the start of an acoustic interval, `SPHDEM` refreshes moving virtual-particle
+positions and normals from their owners' poses. It uses averaged velocity and
+acceleration from the preceding solid steps, or instantaneous kinematics at
+startup. It advances SPH with DKD and collects the new hydraulic wrench. Both
+halves of each DEM KDK step use that wrench throughout the interval.
 
-DEM assembly refreshes the base load from Contacts, Bonds, and additive external forces. `addLSParticleExternalForceAndTorque()` contributes only to that base. Use `finalizeLSParticleLoads()` for operations that depend on the composed load, including damping and constraint projection. At an acoustic refresh, the solver recomposes the stored base and the new reaction before finalization. Contact and Bond histories advance through their regular DEM assembly only. The same stream orders CUDA accumulation and composition.
+Ordinary DEM assembly saves the Contact and Bond loads and adds the held
+fluid reaction in one pass over the LS owners. The solver then evaluates
+`addLSParticleExternalForceAndTorque()` and calls `finalizeLSParticleLoads()`
+for damping and constraints. At an acoustic refresh it combines the saved
+Contact and Bond loads with the new fluid reaction and reevaluates both hooks
+before the first half kick. Each reevaluation starts from the freshly
+composed loads. Regular DEM assembly owns Contact and Bond history updates.
+The same CUDA stream orders the device operations.
 
-`SPHDEM` retains existing owner-local boundary samples across runtime initialization and appends samples for new LS owners. Owner-map and kinematic-reference refreshes consume that accepted sample collection. Removing LS owners retains the surviving sample order and remaps owner indices. CPU, GPU and Hybrid then refresh their required search storage and current loads; search-grid rebuilding itself leaves local sampling intact.
+`SPHDEM` retains existing owner-local virtual particles across runtime initialization
+and appends virtual particles for new LS owners. Owner-map and
+kinematic-reference refreshes use that collection. Removing LS owners
+retains the surviving virtual-particle order and remaps owner indices. CPU, GPU and Hybrid then refresh their required search storage and current loads; search-grid rebuilding itself leaves local sampling intact.
 
-Current-time observations use the acoustic-start position, velocity, and density to reconstruct fluid output. `SPHDEM` temporarily exposes that fluid state and the current solid-boundary geometry while retaining the leading endpoint, search references, wall velocity history, and held reaction. In Hybrid, the device supplies wall reaction and volume fields for observation, and the host keeps its authoritative wall kinematics and velocity history.
+Observations use the integrated fluid state at a synchronized acoustic
+endpoint. `SPHDEM` temporarily presents the current solid-boundary geometry
+and wall statistics derived from the completed solid interval. This keeps
+search references, wall velocity history and held reactions available for
+continued integration. In Hybrid, the device supplies wall reaction and
+volume fields for observation, and the host keeps wall kinematics and the
+previous virtual-particle velocity.
 
 ## History Debugging Checklist
 

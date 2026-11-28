@@ -1,6 +1,6 @@
 /**
  * @file virtualParticle.h
- * @brief Defines internally generated SPH boundary samples and wall-reaction state.
+ * @brief Defines SPH virtual boundary particles and their wall-reaction state.
  */
 #pragma once
 
@@ -22,7 +22,7 @@ public:
 
     virtualParticle() = default;
 
-    /** Creates one owner-local boundary quadrature sample. */
+    /** Creates one virtual particle for owner-local boundary quadrature. */
     virtualParticle(const Vec3& localPosition, const Vec3& localNormal, Real volume, int ownerLSParticleIndex) noexcept { setLocalValues(localPosition, localNormal, volume, ownerLSParticleIndex); }
 
     const Vec3& localPosition() const noexcept { return localPosition_; }
@@ -78,16 +78,16 @@ public:
     struct priorForceField;
     struct previousKinematicsVelocityField;
 
-    /** Mutable device view of generated wall-sample state. */
+    /** Mutable device view of generated virtual boundary particles. */
     struct device_type : pointMass::device_type {
-        Vec3* localPosition_{nullptr};       ///< Body-frame sample positions.
+        Vec3* localPosition_{nullptr};       ///< Body-frame virtual-particle positions.
         Vec3* localNormal_{nullptr};         ///< Body-frame outward normals.
         Real* volume_{nullptr};              ///< Boundary quadrature volumes.
         int* ownerLSParticleIndex_{nullptr}; ///< Owner rigid-body indices.
         Vec3* normal_{nullptr};              ///< Current world outward normals.
         Vec3* acceleration_{nullptr};        ///< Current wall accelerations.
         Vec3* priorForce_{nullptr};          ///< Viscous reaction retained for the advection interval.
-        Vec3* previousKinematicsVelocity_{nullptr}; ///< Previous sampled world velocity for prescribed motion.
+        Vec3* previousKinematicsVelocity_{nullptr}; ///< Previous world velocity of the prescribed virtual particle.
     };
 
 private:
@@ -96,14 +96,14 @@ private:
     using pointMass::updatePosition;
     using pointMass::updateVelocity;
 
-    Vec3 localPosition_{Vec3::zero()}; ///< Body-frame sample position.
+    Vec3 localPosition_{Vec3::zero()}; ///< Body-frame virtual-particle position.
     Vec3 localNormal_{Vec3::zero()};   ///< Body-frame outward unit normal.
-    Real volume_{0.0};                 ///< Effective quadrature volume; zero for an inactive sample.
+    Real volume_{0.0};                 ///< Effective quadrature volume; zero for an inactive virtual particle.
     int ownerLSParticleIndex_{-1};     ///< Stable owner rigid-body index.
     Vec3 normal_{Vec3::zero()};        ///< Current world outward unit normal.
     Vec3 acceleration_{Vec3::zero()};  ///< Current wall-point acceleration.
     Vec3 priorForce_{Vec3::zero()};    ///< Viscous reaction retained for the advection interval.
-    Vec3 previousKinematicsVelocity_{Vec3::zero()}; ///< Previous wall-sample velocity for prescribed motion.
+    Vec3 previousKinematicsVelocity_{Vec3::zero()}; ///< Previous world velocity of the prescribed virtual particle.
 
 public:
     struct localPositionField {

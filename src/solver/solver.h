@@ -91,12 +91,12 @@ public:
     /** Writes one output frame immediately from a synchronized snapshot. */
     void writeOutput();
     /**
-     * Calls @p observer with host state synchronized to time(), temporarily
-     * completing deferred multirate work without changing its continuation.
-     * Nested observations and writeOutput() share the same snapshot. The
-     * observer must not advance or modify the solver; copied values remain
-     * valid after return, but references to temporary host state do not.
-     * Deferred state is restored even when the observer throws.
+     * Calls @p observer with synchronized host state at time().
+     * A multirate solver must reach its next synchronization point first.
+     * Nested observations and writeOutput() share the same snapshot.
+     * The observer must leave the solver unchanged. Copied values remain valid
+     * after return. References into temporary host state expire on return.
+     * Temporary state is restored even when the observer throws.
      * Reentrant initialize(), step(), and solve() calls are rejected.
      */
     void observeCurrentState(const std::function<void(const solver&)>& observer);
@@ -113,14 +113,22 @@ public:
     void prepareInitialStateRestore();
     /**
      * Advances @p numberOfSteps DEM steps, initializing or resuming as needed.
-     * Repeated calls continue from the current time and permit append-only model
+     * Synchronized states are available at scheduled output and at completion.
+     * Repeated calls continue from the current time and permit append-only
      * additions between solves.
      */
     void solve(int numberOfSteps);
     /** Validates and initializes the selected execution policy without advancing. */
     void initialize();
-    /** Advances exactly one DEM time step. */
+    /** Advances one DEM step and returns at a synchronization point. */
     void step();
+    /** Advances one DEM step; @p synchronizationBound includes the step being taken.
+     * The solver must synchronize within that many DEM steps. Use a smaller
+     * bound only if it still reaches any interval already in progress.
+     */
+    void step(int synchronizationBound);
+    /** Counts outstanding DEM steps to the currently scheduled synchronization point. */
+    virtual int stepsUntilSynchronized() const noexcept { return 0; }
     /** Waits for all queued solver work in the selected backend. */
     void synchronize();
     /** Synchronizes solver-owned device state back to host containers. */
@@ -133,6 +141,8 @@ protected:
     virtual void initializeRuntimeState();
     /** Makes a deferred common-time view authoritative before a physical edit. */
     virtual void commitDeferredStateForMutation() {}
+    /** Maximum number of DEM steps through the next required synchronization point. */
+    int synchronizationBound() const noexcept { return synchronizationBound_; }
     cudaStream_t gpuStream() const noexcept;
     /** Selects the configured CUDA device for the calling host thread. */
     void activateGPUDevice() const;
@@ -190,6 +200,8 @@ private:
     void validateConfiguration() const;
     /** Rejects integration lifecycle changes while temporary state is visible. */
     void requireNoCurrentStateObservation() const;
+    /** Requires all integrated subsystems to represent the same time. */
+    void requireSynchronizedState() const;
     /** Lazily creates the configured CUDA-device stream. */
     void initializeDeviceContext();
     /** Resolves and creates the configured output-directory structure. */
@@ -210,6 +222,7 @@ private:
     Real timeStep_{1.0e-6};                           ///< DEM integration step.
     Real time_{0.0};                                  ///< Current represented simulation time.
     int stepCount_{0};                                ///< Number of completed DEM steps.
+    int synchronizationBound_{1};                    ///< Step bound for the active advance call.
     int device_{0};                                   ///< Zero-based CUDA device index.
     executionMode executionMode_{executionMode::CPU}; ///< Selected runtime policy.
     std::string outputDirectory_;                     ///< Root output directory.

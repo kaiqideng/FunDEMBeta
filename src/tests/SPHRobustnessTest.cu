@@ -279,8 +279,8 @@ void testActualCrossCellGuard(executionMode mode)
     const int firstSteps = cpu.SPHStepInterval();
     for (int step = 0; step < firstSteps; ++step)
     {
-        cpu.step();
-        device.step();
+        cpu.step(firstSteps - step);
+        device.step(firstSteps - step);
     }
     // The initial advection neighborhood excludes the distant pair. Move it
     // into support without invalidating or starting another advection interval.
@@ -289,8 +289,8 @@ void testActualCrossCellGuard(executionMode mode)
     const int nextSteps = cpu.SPHStepInterval();
     for (int step = 0; step < nextSteps; ++step)
     {
-        cpu.step();
-        device.step();
+        cpu.step(nextSteps - step);
+        device.step(nextSteps - step);
     }
     device.observeCurrentState([](const solver&) {});
     const auto& cpuParticles = cpu.SPHParticles().host();

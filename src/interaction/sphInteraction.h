@@ -35,7 +35,7 @@ struct FluidStateStatistics {
 struct BoundaryMotionStatistics {
     math::Real maximumVelocity_{0.0};     ///< Largest finite boundary speed.
     math::Real maximumAcceleration_{0.0}; ///< Largest finite boundary acceleration.
-    int invalidValueCount_{0};            ///< Number of invalid boundary samples.
+    int invalidValueCount_{0};            ///< Number of invalid virtual particles.
 };
 
 FUNDEM_MATH_HD inline BoundaryMotionStatistics evaluateBoundaryMotionStatistics(
@@ -184,7 +184,7 @@ struct Wrench {
 };
 static_assert(std::is_standard_layout_v<Wrench> && sizeof(Wrench) == 2 * sizeof(math::Vec3));
 
-/** Holds the independent non-fluid and hydraulic wrenches of one LS body. */
+/** Holds the independent Contact/Bond and hydraulic wrenches of one LS body. */
 struct LSBoundaryLoads {
     Wrench base_;
     Wrench hydraulic_;
@@ -203,17 +203,17 @@ public:
 
     /** Releases owner mappings and accumulator state while retaining the configured motion mask. */
     void reset() noexcept;
-    /** Selects finite-mass owners that follow imposed motion when sampled by SPH. */
+    /** Selects finite-mass owners whose virtual particles follow imposed motion. */
     void setPrescribedMotionMask(std::vector<unsigned char> mask, std::size_t ownerCount);
     bool isMotionPrescribed(int ownerIndex) const noexcept;
-    /** Builds owner ranges and current kinematics from local samples grouped by LS owner. */
+    /** Builds owner ranges and current kinematics from local virtual particles grouped by LS owner. */
     void initialize(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity);
-    /** Samples complete left-endpoint LS kinematics, before force assembly clears the loads. */
+    /** Accumulates complete left-endpoint LS kinematics before force assembly clears the loads. */
     void accumulateKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, math::Real timeStep = 0.0);
     /** Starts the prescribed-motion difference at the complete initialized endpoint. */
     void resetKinematicsReference(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles);
-    /** Refreshes the current boundary pose, using completed-interval averages or instantaneous kinematics when @p sampleCount is zero. */
-    void prepareKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int sampleCount);
+    /** Refreshes the current boundary pose, using completed-interval averages or instantaneous kinematics when @p completedDEMSteps is zero. */
+    void prepareKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int completedDEMSteps);
     /** Reduces virtual-particle reaction forces and torques by LS owner. */
     void collectForceAndTorque(const virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles);
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
@@ -221,28 +221,26 @@ public:
     void uploadPrescribedMotionMask(cudaStream_t stream);
     const unsigned char* devicePrescribedMotionMask() const noexcept { return devicePrescribedMotionMask_.data(); }
     /** Averages host kinematics and uploads only the fields required by device SPH. */
-    void prepareDeviceKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int sampleCount, cudaStream_t stream);
+    void prepareDeviceKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int completedDEMSteps, cudaStream_t stream);
     /** Downloads the boundary force field and reduces it through the common host owner mapping. */
     void copyForceAndTorqueFromDevice(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, cudaStream_t stream);
 #endif
-    /** Captures the newly assembled non-fluid force and torque. */
-    void captureBaseLoads(const LSParticleContainer& LSParticles);
-    /** Sets total force and torque from the saved base and held fluid reactions. */
-    void composeLoads(LSParticleContainer& LSParticles) const;
+    /** Combines Contact/Bond and held fluid loads, optionally capturing the current Contact/Bond loads first. */
+    void composeLoads(LSParticleContainer& LSParticles, bool captureBase = false);
     LSBoundaryLoadContainer& ownerLoads() noexcept { return ownerLoads_; }
     const LSBoundaryLoadContainer& ownerLoads() const noexcept { return ownerLoads_; }
     double deviceMemoryGB() const noexcept;
-    /** Clears kinematic sums while retaining the owner mapping and sample velocity references. */
+    /** Clears kinematic sums while retaining the owner mapping and previous virtual-particle velocities. */
     void clearKinematics() noexcept;
 
 private:
-    struct SampleMotion
+    struct VirtualParticleMotion
     {
         Vec3 velocitySum_{Vec3::zero()};
         Vec3 accelerationSum_{Vec3::zero()};
     };
-    std::vector<int> ownerOffsets_;     ///< Ranges in the samples grouped by LS owner.
-    std::vector<SampleMotion> motion_;  ///< Velocity and acceleration sums per sample.
+    std::vector<int> ownerOffsets_;     ///< Virtual-particle ranges grouped by LS owner.
+    std::vector<VirtualParticleMotion> motion_;  ///< Velocity and acceleration sums per virtual particle.
     LSBoundaryLoadContainer ownerLoads_; ///< World DEM and SPH loads per LS owner.
     std::vector<unsigned char> prescribedMotionMask_; ///< Nonzero for owners with imposed motion.
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA

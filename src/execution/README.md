@@ -136,7 +136,16 @@ The shared SPH formulas are split intentionally:
 
 CPU loops and CUDA kernels compose these functions in the same order. The physical support remains `2h` while the search radius can include a displacement skin. The solver reuses the search while the maximum displacement stays within half the skin and rebuilds it as needed. The same per-particle diagnostic rules feed the host and CUDA reductions. [Shared SPH state](../interaction/sphInteraction.h)
 
-The fluid advances with drift–kick–drift (DKD), and solid DEM uses kick–drift–kick (KDK). Each acoustic update aggregates virtual-wall reactions into one world-frame force and torque per LS body. The solver combines that hydraulic wrench with the current non-fluid wrench for each DEM step within the interval. CPU and Hybrid assemble rigid-body loads on the host. GPU assembles them on the device.
+The fluid advances with drift–kick–drift (DKD), and solid DEM uses
+kick–drift–kick (KDK). The solver chooses the acoustic duration before the
+fluid update so each required observation uses a synchronized endpoint.
+Each acoustic update aggregates virtual-wall reactions
+into one world-frame force and torque per LS body. The solver combines the
+Contact/Bond and hydraulic wrenches before applying external loads, damping
+and constraints. This order applies during ordinary solid force assembly and
+when a new acoustic interval refreshes the hydraulic wrench ahead of the first
+solid kick. CPU and Hybrid assemble solid loads on the host. GPU assembles
+them on the device.
 
 The optional `math::periodicDomain` in `FluidInteractionParameters` supplies
 minimum-image separations for fluid and virtual-wall terms. Shared

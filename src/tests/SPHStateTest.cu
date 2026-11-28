@@ -117,11 +117,11 @@ int main()
     {
         SPHDEM uninterrupted{executionMode::Hybrid};
         SPHDEM withOutput{executionMode::Hybrid};
-        SPHDEM split{executionMode::Hybrid};
+        SPHDEM scheduled{executionMode::Hybrid};
         SPHDEM CPUReference{executionMode::CPU};
         configure(uninterrupted);
         configure(withOutput);
-        configure(split);
+        configure(scheduled);
         configure(CPUReference);
 
         const auto stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
@@ -135,12 +135,11 @@ int main()
         uninterrupted.solve(25);
         CPUReference.solve(25);
         withOutput.solve(25);
-        split.solve(7);
-        split.solve(18);
+        for (int remaining = 25; remaining > 0; remaining -= 3)
+            scheduled.solve(remaining < 3 ? remaining : 3);
 
         requireEqual(uninterrupted, CPUReference, "CPU and Hybrid SPH execution produced different numerical states.");
-        requireEqual(uninterrupted, withOutput, "SPH output cadence changed the numerical state.");
-        requireEqual(uninterrupted, split, "Splitting solve() changed the SPH numerical state.");
+        requireEqual(scheduled, withOutput, "Hybrid output must match explicit solve endpoints at the same steps.");
 
         SPHDEM changedConfiguration{executionMode::Hybrid};
         configureSingleParticle(changedConfiguration, SPHParticle{{0.0, 0.0, 0.0}, {0.2, 0.0, 0.0}}, 1.0e-4, math::Vec3::zero(), 0.5, 5.0);
@@ -157,7 +156,7 @@ int main()
         changedConfiguration.setSPHSoundSpeed(8.0);
         changedConfiguration.solve(11);
         restartedFromCurrentState.solve(11);
-        requireEqual(changedConfiguration, restartedFromCurrentState, "Changing solver or SPH configuration after a partial SPH step reused stale deferred state.");
+        requireEqual(changedConfiguration, restartedFromCurrentState, "Changing solver or SPH configuration at a clipped acoustic endpoint reused stale state.");
 
         SPHDEM stationary{executionMode::Hybrid};
         configureSingleParticle(stationary, SPHParticle{{0.0, 0.0, 0.0}}, 1.0e-4, math::Vec3::zero(), 1.0, 10.0);

@@ -276,21 +276,27 @@ separately. See the
 [SPH physical-state contract](../src/solver/README.md#restoring-represented-time-sph-physical-state)
 before implementing a frontend.
 
-In a derived `SPHDEM` solver, use `addLSParticleExternalForceAndTorque()`
-for independent additive loads, such as a fixed force or moment. The solver
-saves these with contact and bond loads. Use `finalizeLSParticleLoads()`
-for forces that depend on the composed load, such as force-dependent damping,
-or for a kinematic load constraint. The finalizer runs after the fluid and
-solid loads are combined, both at acoustic refresh and at normal solid-force
-assembly. Use the CPU overload in CPU and Hybrid modes, and the CUDA
-overload in GPU mode.
+In a derived `SPHDEM` solver, `addLSParticleExternalForceAndTorque()` reads
+the Contact and Bond loads already combined with the held fluid reaction.
+Use it to evaluate and add the current external force and torque. Use
+`finalizeLSParticleLoads()` to apply damping and constraints after the
+external force and torque have been added.
+
+An acoustic refresh reevaluates both hooks from the saved Contact and Bond
+loads and the new fluid reaction. Write the external hook as a load
+evaluation, since a refresh can run it again at the same solid time.
+Update any persistent history on the accepted step schedule. Use the host
+overloads in CPU and Hybrid modes and the CUDA overloads in GPU mode.
 [SPH load assembly](../src/solver/README.md#force-assembly-order)
 shows the full order.
 
-Scheduled output includes step zero but does not force a final frame when
-the last step is off cadence. `writeOutput()` writes immediately and resets
-the next scheduled step. `step()` alone does not trigger periodic output;
-prefer `solve()` until you need an explicit stepping loop.
+Scheduled output includes step zero and any later scheduled step reached
+by `solve()`. Use `writeOutput()` at a synchronized state to write an
+immediate frame and set the next scheduled step. `step()` advances one
+synchronized DEM step. Use `solve()` for automatic interval clipping at
+native output and completion. An explicit loop using `step(bound)` defines
+its own synchronization points. See
+[SPH time synchronization](SPH_CORRECTIONS.md#1-synchronization-points-and-observations).
 
 ## 8. Extend the model
 

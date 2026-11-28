@@ -171,11 +171,11 @@ int main()
     namespace fs = std::filesystem;
     try
     {
-        SPHDEM uninterrupted;
+        SPHDEM scheduled;
         SPHDEM withOutput;
         SPHDEM split;
         SPHDEM manualOutput;
-        configure(uninterrupted);
+        configure(scheduled);
         configure(withOutput);
         configure(split);
         configure(manualOutput);
@@ -188,7 +188,8 @@ int main()
 
         verifyCurrentStateObservation(outputDirectory);
 
-        uninterrupted.solve(25);
+        for (int remaining = 25; remaining > 0; remaining -= 3)
+            scheduled.solve(remaining < 3 ? remaining : 3);
         withOutput.solve(25);
         split.solve(7);
         split.solve(18);
@@ -196,9 +197,8 @@ int main()
         manualOutput.writeOutput();
         manualOutput.solve(18);
 
-        requireEqual(uninterrupted, withOutput, "SPH output cadence changed the numerical state.");
-        requireEqual(uninterrupted, split, "Splitting solve() changed the SPH numerical state.");
-        requireEqual(uninterrupted, manualOutput, "Writing output between CPU SPH solve() calls changed the continuation state.");
+        requireEqual(scheduled, withOutput, "Scheduled output must match explicit solve endpoints at the same steps.");
+        requireEqual(split, manualOutput, "Writing at a shared CPU SPH endpoint changed the continuation state.");
 
         SPHDEM changedConfiguration;
         configureSingleParticle(changedConfiguration, SPHParticle{{0.0, 0.0, 0.0}, {0.2, 0.0, 0.0}}, 1.0e-4, math::Vec3::zero(), 0.5, 5.0);
@@ -215,7 +215,7 @@ int main()
         changedConfiguration.setSPHSoundSpeed(8.0);
         changedConfiguration.solve(11);
         restartedFromCurrentState.solve(11);
-        requireEqual(changedConfiguration, restartedFromCurrentState, "Changing solver or SPH configuration after a partial SPH step reused stale deferred state.");
+        requireEqual(changedConfiguration, restartedFromCurrentState, "Changing solver or SPH configuration at a clipped acoustic endpoint reused stale state.");
 
         SPHDEM stationary;
         configureSingleParticle(stationary, SPHParticle{{0.0, 0.0, 0.0}}, 1.0e-4, math::Vec3::zero(), 1.0, 10.0);

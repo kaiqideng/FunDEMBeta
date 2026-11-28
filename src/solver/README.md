@@ -95,7 +95,7 @@ arbitrary fluid observation is a checkpoint.
 ### Restoring Represented-time SPH Physical State
 
 `SPHDEM::captureContinuationState()` returns an `SPHContinuationState` at the
-represented completed DEM time. It includes unwrapped fluid coordinates,
+synchronized completed DEM time. It includes unwrapped fluid coordinates,
 velocity, inverse mass, density/pressure and the other physical particle
 fields. Capture shares the solver's reversible observation scope and keeps
 the integrated endpoint intact. The application owns its source progress.
@@ -106,13 +106,10 @@ inserted. It restores the physical fields. The first initialization retains
 the supplied density and flags, then rebuilds neighborhoods, virtual wall
 samples, and pressure, viscous, and coupling loads on CPU, GPU or Hybrid.
 
-This starts a new acoustic/advection interval at elapsed zero. It does not
-restore the old private leading endpoint, acoustic/advection phase or search
-buffers. Those future quantities may depend on omitted particles. Thus the
-physical-state rebase is distinct from uninterrupted same-solver continuation
-and does not promise identical subsequent floating-point trajectories. The
-core interfaces do not decode application files or assign stable application
-source IDs.
+This starts a new acoustic/advection interval at elapsed zero and builds
+fresh search buffers from the restored population. A physical-state rebase
+can change the later trajectory, especially when the saved population is a
+subset. Applications own their file formats and stable source IDs.
 
 ### Explicit Runtime Mutations
 
@@ -166,9 +163,9 @@ LS geometry bindings. Position, velocity, gravity and time-step changes retain
 search configuration; they still take the history-neutral physical refresh.
 Disposable contact-range/history buffers may be rebuilt.
 
-For SPH, `commitDeferredStateForMutation()` accepts the represented common-time
-state and discards its incompatible leading acoustic endpoint. Accepted fluid
-particles retain their indices. Existing LS
+For SPH, `commitDeferredStateForMutation()` accepts the synchronized state
+and resets the integration schedule and searches for the edit. Accepted
+fluid particles retain their indices. Existing LS
 owners retain their local virtual-wall samples; only new owners are sampled once
 fluid is available. Removal keeps surviving samples in order and remaps their
 owner indices. Initialization refreshes world geometry, coupling references,
@@ -188,17 +185,19 @@ The solver groups its state by stage and lifetime.
 | --- | --- |
 | `Fluid` | Groups the fluid particle container `particles_` with the validated uniform settings `properties_`. `FluidProperties` derives constants and current stage parameters. |
 | `TimeInterval` | Stability limit, quantized duration and integer interval; reused for acoustic and advection steps. |
-| `StepState` | Stability intervals, reduced fluid statistics, step counters, advection/search progress, and the acoustic-start storage `intervalStart_`. |
+| `StepState` | Stability intervals, reduced fluid statistics and the active acoustic and advection progress. |
 | `FluidNeighborhood` | CPU fluid and wall neighbor rows, CUDA fluid and wall grids, and the reference positions for search reuse. |
-| `virtualParticleCoupling` | Owner ranges, per-owner base and hydraulic loads, and on-demand host motion sums for moving samples. |
-| `OutputSnapshot` | Leading fluid/boundary host buffers temporarily replaced by a synchronized observation; no device or integration-state copy is restored. |
+| `virtualParticleCoupling` | Owner ranges, per-owner Contact/Bond and hydraulic loads, and on-demand host motion sums for moving virtual particles. |
+| `OutputSnapshot` | Reversible host fluid and wall buffers for a synchronized observation or solve completion. |
 
-`StepState::resetProgress()` resets scheduling and stability state while
-retaining the allocation for `intervalStart_`. Each acoustic interval fills
-that storage with its starting position, velocity, and density. GPU and
-Hybrid keep the start record on the device during integration.
+`StepState::resetProgress()` resets interval and stability progress. Acoustic
+start values need no separate array because output uses integrated endpoints.
 
-CPU and GPU collect statistics independently but share acoustic-limit checking, time quantization, search-buffer calculation and advection-phase advancement. Both backends use the same interaction stage parameters.
+CPU and GPU collect statistics independently and share acoustic-limit
+checking, time quantization, search-buffer calculation and advection-phase
+advancement. Each reduction validates density and computed fields immediately.
+The solver carries only the maximum fluid speed and acceleration into later
+stages. Both backends use the same interaction stage parameters.
 
 The CUDA uniform grid checks the dimensions and total cell count against its
 integer index range before allocating search storage. An empty fluid or
@@ -210,15 +209,14 @@ place. Subsequent stepping and synchronized observations reject the failed
 solver instance. To continue a failed run, initialize a new solver from
 valid input or a previously accepted State.
 
-The current acoustic interval retains its own integer length because the stability calculation may already have selected a different length for the next interval. Its elapsed sample count, remaining substeps, and physical duration are derived from the current interval's two counters and the DEM step. A second fluid clock and initialized-population caches are unnecessary: new fluid intervals start only when the solid clock reaches the preceding acoustic endpoint, and changed models use normal initialization. CPU and Hybrid share host-solid advancement and force assembly; device SPH stages consume the common interaction-parameter record.
+The current acoustic interval retains its own integer length because the stability calculation may already have selected a different length for the next interval. Its completed DEM-step count, remaining substeps, and physical duration are derived from the current interval's two counters and the DEM step. A second fluid clock and initialized-population caches are unnecessary: new fluid intervals start only when the solid clock reaches the preceding acoustic endpoint, and changed models use normal initialization. CPU and Hybrid share host-solid advancement and force assembly; device SPH stages consume the common interaction-parameter record.
 
-Acoustic-start free-surface flags need no separate copy because
-classification stays fixed during a DKD interval. Source preparation precedes
-the acoustic-start record so the endpoint observes the same particle population.
-
-The SPH acoustic time step is an integer multiple of the DEM time step and
-stays within the acoustic limit. Its minimum is one DEM step. Initialization
-rejects a DEM step that exceeds the acoustic or advection/viscous limit.
+Source preparation precedes fluid integration. Free-surface classification
+stays fixed during a DKD interval. The acoustic time step is an integer
+multiple of the DEM time step, with a minimum of one step. Stability limits,
+the proposed synchronization bound and source transitions can shorten the
+next accepted interval. Initialization rejects a DEM step that exceeds the
+acoustic or advection/viscous limit.
 
 At each advection start, `SPHDEM` refreshes the applicable boundary and source
 state, builds the fluid and virtual-wall search, classifies the free surface,
@@ -229,6 +227,8 @@ can move. Both DKD half drifts check fluid displacement only because wall
 positions hold throughout each acoustic step.
 
 The search skin comes from maximum fluid and wall velocities and accelerations.
+Stationary walls supply zero speed and acceleration through the existing
+static-boundary classification. Moving walls use their measured bounds.
 The displacement limit is half the skin. An exhausted limit, invalid
 references or changed population rebuild the search and capture new references.
 This preserves density, viscous prior force and the advection phase.
@@ -259,8 +259,8 @@ rejected while `initialized()` is true. Setting an identical value is a no-op,
 including while initialized. Apply actual changes at the ordinary synchronized
 lifecycle boundary, not concurrently with a running stage.
 
-The API configures SPH neighbor images. Integration and dense-output buffers
-keep continuous physical coordinates. For wrapped display or file coordinates,
+The API configures SPH neighbor images. Integrated states and synchronized
+output keep continuous physical coordinates. For wrapped display or file coordinates,
 apply wrapping to a detached output copy. A boundary adapter supplies any
 periodic solid contact or Bond policy. All device grid/interaction helpers
 use the caller's stream; the public setter configures metadata, not device work.
@@ -318,11 +318,17 @@ Backend tags on containers describe where calculation occurs; they do not by the
 construction/reconfiguration
     -> initialize on demand
     -> initialized stepping phase
-    -> solve completion snapshot and host synchronization
+    -> synchronized solve completion and host observation
     -> construction/reconfiguration allowed again
 ```
 
-`solve(n)` owns a complete stage and returns with current host-visible state. `step()` leaves the solver initialized so repeated manual stepping avoids reinitialization. While initialized, ordinary setters that invalidate container sizes, mode selection, time integration, or device state are rejected. Explicit reset/removal uses the separate synchronized runtime-mutation path above.
+`solve(n)` returns with synchronized host-visible state. `step()` leaves the
+solver initialized at a common-time boundary so repeated manual stepping
+avoids reinitialization. `step(bound)` permits an active multirate interval
+within the supplied bound. While initialized, ordinary setters that affect
+container sizes, mode selection, time integration or device state are
+rejected. Explicit reset and removal use the synchronized runtime-mutation
+path above.
 
 Repeated `solve()` calls preserve time, total step count, frame count, valid contact history, and existing objects. Appending objects or changing prescribed LS motion invalidates deferred integration state so the next initialization rebuilds working storage from the current host objects.
 
@@ -337,18 +343,23 @@ sphere and mixed sphere–LS interactions before the external-load hook.
 ```text
 clear solid force and torque
     -> LS contacts and bonds
-    -> addLSParticleExternalForceAndTorque (additive loads)
-    -> save the per-body base force and torque
-    -> compose base and held fluid force and torque
-    -> finalizeLSParticleLoads (load-dependent forces and constraints)
+    -> save the per-body Contact/Bond force and torque
+    -> compose the saved loads and held fluid force and torque
+    -> addLSParticleExternalForceAndTorque (evaluate and add external loads)
+    -> finalizeLSParticleLoads (damping and constraints)
     -> second velocity half-kick
 ```
 
-An acoustic refresh updates the held fluid load, recomposes it with the saved
-base, and runs the finalizer before the first half-kick. The GPU additive hook
-receives a device view and stream. The CPU additive hook receives the mutable
-host particle container. The SPH finalizer receives the execution tag and the
-solver stream in its GPU overload.
+CPU and Hybrid save the Contact/Bond wrench and compose the held fluid load
+in the same per-owner traversal. GPU does the same in one CUDA launch.
+An acoustic refresh updates the held fluid load and recomposes it with the
+saved Contact/Bond wrench before the first half-kick. The external hook and
+finalizer then run again on that fresh total. Keep history updates outside
+the external hook, which can evaluate loads twice at the same solid time.
+Contact and Bond histories advance with ordinary DEM assembly. The host
+external hook receives the mutable particle container on CPU and Hybrid. The
+GPU hook receives a device view and the solver stream. The finalizer receives
+the execution tag and, in its GPU overload, the solver stream.
 
 ## SPH Stage Coordination
 
@@ -361,7 +372,14 @@ they need candidates. Backend stages share the physical parameters in
 
 The solver owns uniform SPH configuration, time-step selection, advection/acoustic stage ordering, and snapshot restoration. It passes current values to the interaction components for each stage and decides when a neighborhood must be rebuilt. The components do not advance the solver clock or choose an output schedule.
 
-CPU, GPU, and Hybrid share one acoustic stage sequence. The fluid uses DKD and evaluates pressure and the corresponding boundary reaction once per acoustic step. At the start of each interval the solver overwrites the separate per-body fluid force and world-frame torque. It combines these values with the base force and torque assembled from contacts, Bonds, and additive external loads. Both KDK half kicks of every solid substep use the held fluid reaction. The load finalizer applies load-dependent forces and constraints to the composed totals. The device interaction kernels and host interaction stages share the formulas in `execution/sphFunctions.h`.
+CPU, GPU, and Hybrid share one acoustic stage sequence. The fluid uses DKD
+and evaluates pressure and the corresponding boundary reaction once per
+acoustic step. The solver overwrites the per-owner fluid force and world-frame
+torque at the start of each interval. Both KDK half kicks of every solid
+substep use the held fluid reaction. The load assembly above applies external
+loads and finalizes the total at the acoustic start and each ordinary solid
+force stage. Host interaction stages and CUDA kernels share the formulas
+in `execution/sphFunctions.h`.
 
 CPU and Hybrid allocate wall velocity and acceleration sums on the first
 moving-boundary sample. Startup reads instantaneous kinematics. The solver
@@ -373,28 +391,50 @@ Applications may override three optional stage hooks.
 
 | Hook | Responsibility |
 | --- | --- |
-| `prepareSPHSources(time, plannedSteps)` | Append particles on the host at the acoustic start and return a positive step count within the plan. Preserve the existing particle prefix. The solver checks the new count and scheduling bound, uploads the new tail in CUDA modes, and refreshes its search caches. |
+| `prepareSPHSources(time, plannedSteps)` | Append particles on the host at the acoustic start and return a positive step count within the already bounded plan. Preserve the existing particle prefix. The solver checks the new count and bound, uploads the new tail in CUDA modes, and refreshes its search caches. |
 | `prescribedLSMotionMask()` | Return an empty mask or one entry per LS owner in current solver order. A nonzero entry means that owner follows prescribed kinematics for boundary sampling. The solver refreshes the mask when initializing or rebuilding runtime state. |
 | `applySPHParticleConstraints()` | Apply host or device constraints at the acoustic start, after the velocity kick, and at the acoustic endpoint. Fresh initialization applies host constraints before initializing thermodynamic fields. The host variant also updates the temporary visible state during observation. Advance application source bookkeeping only when `acceptedStart` is true. |
-| `updateSPHBoundary()` | Update effective virtual-wall quadrature and report whether advection needs preparation. The host variant receives `initializing=true` after local sample preparation and `false` during observations. Acoustic starts update moving samples before invoking the active backend hook. |
+| `updateSPHBoundary()` | Update effective virtual-wall quadrature and report whether advection needs preparation. The host variant receives `initializing=true` after local virtual-particle preparation and `false` during observations. Acoustic starts update moving virtual particles before invoking the active backend hook. |
 
 The default hooks leave the source, constraint and wall fields alone. The
 derived application owns its source bookkeeping across observations and
 fresh-solver restores.
 
-## SPH Leading-Time Observations and Continuation
+## SPH Synchronized Observations and Continuation
 
-The acoustic-start record holds only position, velocity, and density. The host observation has a single lifetime state: none, temporary output observation, or retained solve completion. Hybrid reads the wall-force, viscous-force, and volume fields from the device while keeping host wall kinematics and the previous prescribed velocity sample.
+At an acoustic start, the solver advances fluid over the accepted interval
+and holds the resulting reaction while the solids catch up. A known frame
+or run limit bounds that interval before fluid integration begins. Plain
+`step()` sets a one-DEM-step bound. `solve(n)` sets bounds at native
+output steps and at the end of its requested step count.
 
-While solids catch up, the committed internal SPH state is at the end of the acoustic interval and may be ahead of `time()`. Use `observeCurrentState(callback)` to read a common-time host view rather than reading integration buffers directly. For an interior fraction `s` of an acoustic interval of length `H`, the DKD quadratic is `x(s) = (1-s)*x0 + s*x1 - 0.5*H*s*(1-s)*(v1-v0)`. It uses the stored endpoint positions and velocities and recovers the constant-acceleration trajectory. Velocity and density use linear interpolation, and pressure is recomputed from density. Interacting-fluid values inside the interval are a dense-output numerical approximation, not a separately reevaluated SPH solution. At common acoustic endpoints the stored SPH solution itself is used.
+An explicit `step(bound)` advances one DEM step. The positive bound includes
+that step and must cover any remaining steps in an active interval.
+`stepsUntilSynchronized()` reports the remaining steps in the interval.
+At zero, `observeCurrentState()`, `writeOutput()`, `solve(0)` and runtime
+mutation can use the integrated common-time state. Between synchronized
+endpoints, the gated operations reject the request before publishing
+or changing state.
 
-Observation updates visible virtual-wall geometry from the actual current solids, evaluates particle constraints at the visible time, and never reruns SPH forces, advances contact/bond history, or alters device state. Nested or throwing observers retain the same continuation. Output cadence therefore does not split the integration interval. `solve()` completion leaves the synchronized host view available and retains the leading endpoint privately; a subsequent unchanged solve restores that endpoint and finishes the remaining solid substeps. Particle-count or configuration changes discard the private continuation and reinitialize from the current visible host state. The same contracts apply to CPU, GPU, and Hybrid execution.
+A synchronized observation evaluates source fields at the represented time
+and projects the current virtual-wall geometry. CPU and Hybrid expose the
+average boundary acceleration from the just-completed solid interval.
+GPU observations use the device sums and current body state. Hybrid
+downloads the wall force, viscous prior force and effective volume, while
+host wall kinematics and the previous virtual-particle velocity remain authoritative.
+Temporary host data are restored even if an observer throws.
 
-In-memory continuation retains the private leading endpoint, interval counters,
-held loads, and search phase. Restoring a represented-time fluid state into a
-new solver starts a new synchronized interval, with searches and loads rebuilt
-from the saved physical fields. Restoring a temporary
-observation swaps the leading buffers back into place for reuse.
+An interactive caller supplies the next output, run or physical-edit
+boundary before opening each interval. If an unexpected pause requests
+synchronization, the caller can finish the outstanding solid steps and
+report the actual stop time. With unchanged settings, inspection at an
+already scheduled endpoint adds no integration. Different bounds,
+including different output cadences, can change the accepted integration
+steps and trajectory.
+
+In-process continuation keeps the accepted endpoint, advection progress,
+held loads and searches. Restoring a saved physical state into a fresh
+solver rebuilds those working values at elapsed zero.
 
 ## Extension Checklist
 

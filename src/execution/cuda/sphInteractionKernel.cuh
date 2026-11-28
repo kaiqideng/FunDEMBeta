@@ -22,7 +22,7 @@ math::Real maximumSPHNeighborDisplacementSquared(const SPHParticleContainer& par
                                                  cudaStream_t stream,
                                                  bool checkBoundary = true);
 
-/** Clears sampled velocity and acceleration accumulators. */
+/** Clears virtual-particle velocity and acceleration sums. */
 void launchClearVirtualParticleKinematics(virtualParticleContainer& virtualParticles, cudaStream_t stream = nullptr);
 /** Accumulates owner-body kinematics. An optional device mask identifies prescribed LS owners. */
 void launchAccumulateVirtualParticleKinematics(virtualParticleContainer& virtualParticles,
@@ -37,7 +37,7 @@ void launchResetVirtualParticleKinematicsReference(virtualParticleContainer& vir
 void launchPrepareVirtualParticleKinematics(virtualParticleContainer& virtualParticles,
                                             const LSParticleContainer& LSParticles,
                                             const math::Vec3& gravity,
-                                            int sampleCount,
+                                            int completedDEMSteps,
                                             cudaStream_t stream = nullptr,
                                             const unsigned char* prescribedOwners = nullptr);
 /** Collects world hydraulic loads for the current acoustic interval. */

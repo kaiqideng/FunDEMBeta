@@ -2,6 +2,7 @@
 
 #include "data/energyOutput.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -11,6 +12,9 @@
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -227,6 +231,7 @@ void solver::writeOutput()
     {
         throw std::logic_error("Output has not been configured.");
     }
+    requireSynchronizedState();
     ensureOutputDirectory();
     observeCurrentState(
         [this](const solver&)
@@ -253,6 +258,7 @@ void solver::observeCurrentState(const std::function<void(const solver&)>& obser
         observer(*this);
         return;
     }
+    requireSynchronizedState();
     activateGPUDevice();
     observingCurrentState_ = true;
     try
@@ -285,6 +291,12 @@ void solver::requireNoCurrentStateObservation() const
         throw std::logic_error("The solver cannot initialize or advance during a current-state observation.");
 }
 
+void solver::requireSynchronizedState() const
+{
+    if (stepsUntilSynchronized() > 0)
+        throw std::logic_error("The solver must reach its next synchronization point before observing or changing the state.");
+}
+
 void solver::solve(int numberOfSteps)
 {
     requireNoCurrentStateObservation();
@@ -292,6 +304,11 @@ void solver::solve(int numberOfSteps)
     {
         throw std::invalid_argument("The number of steps cannot be negative.");
     }
+    const int stepsToSynchronization = stepsUntilSynchronized();
+    if (stepsToSynchronization > numberOfSteps)
+        throw std::logic_error("The solve would end before the current synchronization point.");
+    if (outputStepInterval_ > 0 && stepsToSynchronization > std::max(0, nextOutputStep_ - stepCount_))
+        throw std::logic_error("The next output is due before the current synchronization point.");
     if (firstSolve_)
     {
         if (!outputDirectory_.empty())
@@ -305,11 +322,13 @@ void solver::solve(int numberOfSteps)
         initialize();
     }
     writeOutputIfDue();
-    for (int stepIndex = 0; stepIndex < numberOfSteps; ++stepIndex)
+    for (int stepsRemaining = numberOfSteps; stepsRemaining > 0; --stepsRemaining)
     {
-        step();
+        const int bound = outputStepInterval_ > 0 ? std::min(stepsRemaining, nextOutputStep_ - stepCount_) : stepsRemaining;
+        step(bound);
         writeOutputIfDue();
     }
+    requireSynchronizedState();
     activateGPUDevice();
     try
     {
@@ -389,6 +408,7 @@ void solver::initialize()
 void solver::prepareRuntimeMutation()
 {
     requireNoCurrentStateObservation();
+    requireSynchronizedState();
     if (runtimeMutationPending_ || advanceTemplate_ == nullptr)
         return;
     activateGPUDevice();
@@ -439,15 +459,31 @@ void solver::clearOutputFiles()
     }
 }
 
-void solver::step()
+void solver::step() { step(1); }
+
+void solver::step(int synchronizationBound)
 {
     requireNoCurrentStateObservation();
+    if (synchronizationBound <= 0)
+        throw std::invalid_argument("The synchronization bound must be positive.");
+    if (stepsUntilSynchronized() > synchronizationBound)
+        throw std::logic_error("The requested step bound ends before the current synchronization point.");
     if (!initialized_)
     {
         initialize();
     }
     activateGPUDevice();
-    (this->*advanceTemplate_)(timeStep_);
+    const int previousBound = std::exchange(synchronizationBound_, synchronizationBound);
+    try
+    {
+        (this->*advanceTemplate_)(timeStep_);
+    }
+    catch (...)
+    {
+        synchronizationBound_ = previousBound;
+        throw;
+    }
+    synchronizationBound_ = previousBound;
     time_ += timeStep_;
     ++stepCount_;
 }
@@ -528,6 +564,7 @@ void solver::synchronize()
 
 void solver::copyDeviceToHost()
 {
+    requireSynchronizedState();
     if (!initialized_ || !usesDevice())
     {
         return;

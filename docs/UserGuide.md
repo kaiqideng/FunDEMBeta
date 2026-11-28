@@ -1152,15 +1152,20 @@ behaviour.
 
 The solver assembles Contact and Bond loads before calling the external-load
 hooks. Gravity enters velocity integration separately from the stored force.
-In `SPHDEM`, place independent additive forces and torques in
-`addLSParticleExternalForceAndTorque()`. The solver saves these terms with
-the Contact and Bond loads, combines the result with the held fluid reaction,
-and calls `finalizeLSParticleLoads()` for load-dependent damping and
-prescribed-motion projection. This finalizer also runs when a new acoustic
-interval installs its updated fluid reaction.
+In `SPHDEM`, `addLSParticleExternalForceAndTorque()` receives the Contact and
+Bond loads already combined with the held fluid reaction. Add the current
+external loads in this hook. Put damping and prescribed-motion projection in
+`finalizeLSParticleLoads()`, which receives the result after the external
+loads have been added.
 
-Use the CPU finalizer for CPU and Hybrid solids, and the CUDA finalizer for
-GPU solids. The CUDA overload works on the supplied solver stream. See the
+At the start of a new acoustic interval, the solver combines the saved Contact
+and Bond loads with the new fluid reaction, then runs the external hook and
+finalizer before the first solid kick. Evaluate external loads from the current
+state each time. Advance any persistent history elsewhere, since the hook
+can run twice at one solid time.
+
+Use the host overloads for CPU and Hybrid solids and the CUDA overloads for
+GPU solids. The CUDA overloads work on the supplied solver stream. See the
 [coupling and load order](SPH_CORRECTIONS.md#2-a-common-held-load-convention).
 
 CPU sphere example:
@@ -1583,7 +1588,9 @@ The DEM time step is the minimum scheduling unit in `SPHDEM`:
 
 If one DEM step is already larger than either SPH limit, initialization throws instead of silently violating the limit. The smoothing length must remain between one and two particle spacings, the configured sound speed must be at least ten times the configured velocity scale, and a level-set boundary grid must not be coarser than the SPH smoothing length. Background grids or compact neighbors normally rebuild once per SPH advection step. Actual fluid and wall displacement is checked against the search buffer; exhausting that buffer triggers an earlier search-only rebuild without resetting density or the advection phase. The physical kernel remains truncated at `2 * smoothingLength`.
 
-Current values are available through `SPHTimeStep()`, `SPHTimeStepLimit()`, `SPHAdvectionTimeStep()`, and their interval getters.
+The time-step and interval getters report the current acoustic and advection
+proposals. The solver may shorten an accepted acoustic interval to a scheduled
+synchronization point or source transition.
 
 SPH uses DKD with two half position steps around a full velocity step. Solid
 DEM uses KDK with two half velocity steps around a full position and
@@ -1599,17 +1606,22 @@ instantaneous kinematics at startup. This is explicit partitioned
 coupling. Energy conservation and stability for strong fluid-solid
 coupling require separate verification.
 
-For current-time host observations between common acoustic endpoints, use `observeCurrentState(callback)` rather than reading leading integration buffers directly. Interior fluid positions use the DKD quadratic through the stored endpoint positions and velocities; velocity and density use linear interpolation, and pressure follows the equation of state. These interior values are a dense-output approximation, not an independent SPH solve at the observation time. At a common endpoint the committed fluid solution is used. Observation leaves the force evaluation schedule, device state, and solid histories unchanged.
+Use `observeCurrentState(callback)` at a synchronization point to read the
+actual integrated fluid and solid state at the same time. Plain `step()`
+ends at such a point. `solve(n)` also ends synchronized and clips acoustic
+intervals before scheduled native output. An application can call
+`step(bound)` to let SPH run ahead for at most that many DEM steps, including
+the current step. It must complete the outstanding
+`stepsUntilSynchronized()` before observing or changing the state. Use the
+same synchronization schedule when comparing runs, since different output
+or solve boundaries can change the accepted SPH step sizes.
 
-`solve()` returns current-time host data even when it stops inside an
-acoustic interval. Calling `solve()` again on the unchanged solver
-continues that interval. A physical runtime edit starts a new interval
-from the synchronized visible state. `captureContinuationState()`
-captures the timestamp and visible fluid fields for transfer to a fresh
-solver. `restoreContinuationState()` restores the fluid at elapsed time zero
-and rebuilds the acoustic plan. The application separately preserves any
-source schedules it owns. See [SPH state and coupling](SPH_CORRECTIONS.md) for the full
-observation, load and restart contracts.
+`captureContinuationState()` captures the synchronized timestamp and fluid
+fields for transfer to a fresh solver. `restoreContinuationState()` restores
+those fields at elapsed time zero and rebuilds the acoustic plan. The
+application separately preserves its source schedules. See
+[SPH state and coupling](SPH_CORRECTIONS.md) for observation, load and restart
+details.
 
 ### 14.6 Optional periodic SPH neighbor images
 

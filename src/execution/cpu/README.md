@@ -73,7 +73,8 @@ reference positions for the displacement check. CPU SPH stage functions
 apply shared formulas using these lists and the loop threshold from
 `parallelPolicy.h`. CPU and Hybrid assemble LS loads on the host. Their
 boundary coupling allocates motion sums for moving samples and maintains
-separate per-owner fields for the base load and the fluid reaction.
+separate per-owner fields for the Contact/Bond load and the fluid reaction.
+The host external-load hook and finalizer run after those fields are combined.
 
 `addContactForceAndTorque(..., historyTimeStep, preserveHistory)` and
 `addBondForceAndTorque(..., preserveHistory)` default to ordinary history

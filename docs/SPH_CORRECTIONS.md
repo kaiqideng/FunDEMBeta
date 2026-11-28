@@ -8,73 +8,76 @@ coupling, preserves boundary samples, and exposes common-time observations.
 | --- | --- |
 | [`SPHDEM`](../src/solver/SPHDEM.h) | Owns fluid settings, the multirate clock, LS–SPH coupling and observation storage. |
 | [`SPHParticle`](../src/particle/SPHParticle.h) | Holds one fluid particle's kinematics, thermodynamic fields and constraint flags. |
-| [`virtualParticle`](../src/particle/virtualParticle.h) | Holds one owner-local wall quadrature sample, its current kinematics and sample force. |
+| [`virtualParticle`](../src/particle/virtualParticle.h) | Holds one owner-local virtual particle, its current kinematics, quadrature volume and hydraulic force. |
 | [`sphInteraction.h`](../src/interaction/sphInteraction.h) | Defines the shared stage inputs, search validity, per-owner loads, CPU interaction stages and wall sampling. |
 
-## 1. One current-time observation scope
+## 1. Synchronization points and observations
 
-Affected code: `solver::observeCurrentState`, `solver::writeOutput`, and the SPH output-snapshot hooks in `src/solver/SPHDEM.cpp`.
+Affected code: the common step and output lifecycle in
+`src/solver/solver.cpp` and SPH interval preparation in `src/solver/SPHDEM.cpp`.
 
-An SPH acoustic interval spans `N` DEM steps. The fluid advances first to the
-acoustic endpoint, and solids reach it through `N` ordinary substeps. An
-observer presents the fluid at the public DEM time during those substeps.
+For one acoustic interval, SPH advances first. The solids then reach the same
+time through ordinary DEM steps. The solver chooses the number of DEM steps
+before starting the fluid update. It uses the stability limit and the nearest
+required synchronization point. Source transitions may shorten the interval.
 
-`observeCurrentState(callback)` provides one common-time host view for scientific output and viewport data. Nested output reuses that view. On exit, including callback exceptions, leading host buffers are restored without changing the numerical continuation. Reentrant `step`, `solve`, and `initialize` are rejected during an observation. The callback receives a const solver; mutating it through a separately captured alias is outside the observer contract.
+- `step()` takes one DEM step and returns at a synchronization point.
+- `solve(n)` shortens acoustic intervals at scheduled native output steps and
+  ends at the requested DEM step. `solve(0)` synchronizes host data at an
+  already synchronized time.
+- `step(bound)` takes one DEM step. The positive bound includes that step and
+  limits how many steps may remain until the next synchronized observation.
+  A bound shorter than the outstanding steps in an active interval is rejected
+  before advancement.
+- `stepsUntilSynchronized()` returns the outstanding DEM steps in the active
+  interval. Zero means the fluid and solids share a clock.
 
-The compact acoustic-start record contains only position, velocity and
-density on both host and device. For an observation inside an interval,
-the solver uses these start values and the integrated endpoint:
+`observeCurrentState(callback)`, immediate native output and physical runtime
+edits require a synchronization point. Every observation uses the integrated
+fluid endpoint. The temporary host view evaluates source constraints and
+presents current virtual-wall geometry and averaged boundary acceleration.
+Startup uses instantaneous kinematics. Nested output shares the same view.
+Host buffers are restored after the callback, including when it throws.
 
-- the DKD quadratic from stored endpoint positions and velocities: `x(s) = (1-s)*x0 + s*x1 - 0.5*H*s*(1-s)*(v1-v0)` for interval fraction `s`;
-- linear velocity and density interpolation, with pressure recomputed from the equation of state;
-- the acoustic-interval free-surface classification and the mean density
-  rate calculated from the two endpoint densities;
-- particle constraints evaluated at the visible time and virtual-boundary geometry rebuilt from the actual solid pose;
-- current rigid-point velocity and the average acceleration from completed
-  DEM samples in the active interval. At startup the solver uses instantaneous
-  kinematics.
+An interactive application supplies known frame steps, run limits and event
+boundaries before starting each interval. An unplanned pause can complete the
+outstanding solid steps and report that synchronized time. Different output
+or solve boundaries can shorten accepted SPH steps and change subsequent
+trajectories. Reading an already synchronized state adds no integration stages.
 
-The position interpolant recovers constant-acceleration DKD motion and
-matches both stored positions. Interior output approximates the interacting
-fluid at the requested time. Observations at common endpoints use the
-committed solution. Force evaluation, interaction history, search state,
-advection phase and device storage remain independent of output frequency.
-
-When `solve()` returns, the synchronized host view remains available and the
-solver retains the leading endpoint for continuation. An unchanged solver
-resumes the remaining DEM substeps. A physical configuration change or
-appended population starts a new interval from the represented state.
-
-`captureContinuationState()` exports the represented time, fluid particle
-values. Prepare a fresh solver with its fluid settings, geometry, solids
-and a matching fluid population before calling `restoreContinuationState()`.
-The solver accepts the recorded fields at elapsed time zero and rebuilds
-the search and coupling plan. The application retains its own source
-state as needed. An unchanged in-process
-resume preserves the original acoustic phase and private endpoint.
+`captureContinuationState()` exports synchronized time and fluid particle
+values. Prepare a fresh solver with its fluid settings, geometry, solids and
+matching fluid population before `restoreContinuationState()`. Restoration
+uses the recorded fields at elapsed time zero and rebuilds the acoustic plan.
+The application retains its own source state.
 
 ## 2. A common held-load convention
 
 Affected code: `src/interaction/sphInteraction.h`, `src/interaction/sphInteraction.cpp`, and CUDA owner-load collection and composition.
 
-CPU, GPU, and Hybrid hold the newly evaluated world force **and world torque** in a per-LS-body array throughout the following solid interval. The fluid reaction is summed from the virtual wall samples once per acoustic interval, using each sample's lever arm at evaluation time.
+CPU, GPU, and Hybrid hold the newly evaluated world force **and world torque** in a per-LS-body array throughout the following solid interval. The fluid reaction is summed from the virtual particles once per acoustic interval, using each particle's lever arm at evaluation time.
 
-`LSBoundaryLoads` pairs two `Wrench` values per LS owner: the base load and
-the hydraulic load. Each wrench holds force and world-frame torque. Every solid force assembly clears the
-body accumulators, evaluates Contact and Bond contributions, and adds
-independent external loads through `addLSParticleExternalForceAndTorque()`.
-The solver saves that base, adds the held fluid terms and calls
-`finalizeLSParticleLoads()` for load-dependent forces and constraints.
-At an acoustic boundary, the new pressure and cached viscous reactions
-replace the fluid fields. The solver recomposes the total and calls the
-finalizer before the first solid half kick. Contact and Bond histories
-continue on the solid schedule. Gravity enters integration separately.
+`LSBoundaryLoads` stores a mechanical wrench and a hydraulic wrench for each
+LS owner. Each wrench holds force and world-frame torque. Solid force assembly
+clears the body accumulators, evaluates Contacts and Bonds, and saves their
+mechanical contribution in the same per-owner pass that adds the held fluid
+reaction. It evaluates external forces and torques through
+`addLSParticleExternalForceAndTorque()` and calls
+`finalizeLSParticleLoads()` for damping and constraints.
 
-| Mode | Wall reaction reduction | Acoustic-start storage |
-| --- | --- | --- |
-| CPU | The host sums each owner's contiguous sample range. | The host copies the three start fields. |
-| GPU | Device kernels sum the sample forces and their moments about each owner. | The solver stream copies the three fields device to device. |
-| Hybrid | Host boundary kinematics are uploaded when needed. Sample forces return to the host, which reduces the owners' loads. | The solver stream copies the three fields device to device. |
+At an acoustic boundary, the newly evaluated pressure and held viscous
+reactions provide the new hydraulic wrench. The solver combines it with the
+saved mechanical wrench and evaluates the external-load hook and finalizer
+again before the first solid half kick. Both hooks start from freshly composed
+inputs. External-load evaluation can repeat at the same solid time, so it
+must leave persistent history unchanged. Contact and Bond histories advance
+on the ordinary solid schedule. Gravity enters integration separately.
+
+| Mode | Wall reaction reduction |
+| --- | --- |
+| CPU | The host sums each owner's contiguous virtual-particle range. |
+| GPU | Device kernels sum sample forces and their moments about each owner. |
+| Hybrid | Host boundary kinematics are uploaded when needed. Virtual-particle forces return to the host for reduction by owner. |
 
 The owner load buffer holds the reduced torque. Each wall sample keeps
 the reaction force used to form the moment.
@@ -85,7 +88,15 @@ Affected code: SPHDEM `advanceCPU`, `advanceGPU`, `advanceHybrid`, and virtual-b
 
 At an acoustic boundary, prescribed-motion preparation runs before fluid evaluation. Virtual geometry is then refreshed from the current solid position and orientation. Boundary velocity and acceleration use averages accumulated over the preceding completed solid interval; startup uses instantaneous kinematics because no completed interval exists. This is an explicit, lagged boundary treatment, not a jointly implicit or exact midpoint fluid-solid solve.
 
-For unconstrained finite-mass solids, new kinematic samples are taken at each solid substep's left endpoint, after the new hydraulic interval load has been installed and before the first velocity kick or force clearing. The sampled total includes contact, fluid, and external contributions. The additive external-force hook runs before the base is saved. The load finalizer runs after composition, providing the combined load to load-dependent forces and constraints. Continuously prescribed motion and infinite-mass motion use differences of sampled world velocities. Before a first velocity difference is available, a prescribed owner supplies the centripetal term from its angular velocity. This classification applies to individual LS owners and preserves their solid mass, inertia, and hydraulic reaction.
+For unconstrained finite-mass solids, the solver samples kinematics at
+each solid substep's left endpoint before the first velocity kick or force
+clearing. The sample uses the load assembled for that kick, including Contacts,
+Bonds, the held fluid reaction and external loads after finalization.
+Continuously prescribed motion and infinite-mass motion use differences of
+sampled world velocities. Before a first velocity difference is available,
+a prescribed owner supplies the centripetal term from its angular velocity.
+This classification applies to individual LS owners and preserves their solid
+mass, inertia and hydraulic reaction.
 
 ## 4. Hydraulic impulse over one acoustic interval
 
@@ -127,7 +138,9 @@ move. After each DKD half drift, only fluid positions need a displacement
 check. Wall positions stay fixed through both half drifts and have already
 met the bound when the acoustic step began.
 
-The solver compares actual displacement to half the search skin. Keeping each
+The search skin uses zero motion bounds for stationary walls. At an advection
+start, moving walls use the measured maximum speed and acceleration. The
+solver compares actual displacement to half the search skin. Keeping each
 member of a pair within half the skin bounds their relative displacement by
 the full skin. Invalid references, population changes, or an exhausted skin
 trigger a rebuild. Displacement checks still reject nonfinite coordinates.
@@ -147,7 +160,7 @@ at very small acoustic time scales.
 and shorten the next interval to a source transition. Preserve the existing
 particle prefix. The solver checks that the count did not shrink and that
 the step count stays within the acoustic plan.
-Insertion precedes the acoustic-start snapshot. CUDA storage preserves the
+Insertion occurs before the acoustic update. CUDA storage preserves the
 integrated prefix and initializes the new tail on the solver stream.
 
 Host and device `applySPHParticleConstraints()` hooks evaluate constraints at
@@ -177,7 +190,7 @@ condition. The setter rejects changes while initialized, but an identical value
 is a no-op. A real change invalidates retained continuation and search state.
 
 Search hashes use wrapped cell coordinates, but physical integration and
-acoustic snapshots retain continuous real coordinates. Free-surface, density,
+synchronized output retain continuous real coordinates. Free-surface, density,
 pressure, and viscous terms use minimum-image separations. Shared bounded cell
 queries avoid duplicate particle visits when the search skin spans an entire
 periodic direction. Wall forces return to the original LS owner with its
@@ -188,11 +201,11 @@ Device grids, copies, and interaction launchers use the caller's stream.
 
 FunDEMBeta exposes `observeCurrentState()` and the core VTU/DAT output path. A
 workbench can build its own frame archive, playback cache, or export format on
-top of that observation interface; those formats and UI settings are not
-implemented or versioned by this library. In particular, a visible-state frame
-must not be described as a complete hidden multirate restart checkpoint unless
-the application actually serializes the leading endpoint, interval counters,
-held loads, source ownership, and search phase described in section 1.
+top of that observation interface. The application owns its formats and UI
+settings. A synchronized particle frame exports physical state for use in a
+fresh solver. In-process continuation also retains the current advection
+phase, search references and coupling loads, and may retain application source
+state.
 
 Refer to the application's current user documentation for its storage limits,
 cleanup policy, and supported reload behavior, rather than using historical
@@ -204,14 +217,11 @@ Affected code: `solver::prepareRuntimeMutation()`,
 `SPHDEM::commitDeferredStateForMutation()`,
 `SPHDEM::initializeRuntimeState()`, and the solid reset/removal interfaces.
 
-This is distinct from a reversible observation or an unchanged continuation.
-The caller must stop between completed steps on the solver's owning thread.
-Before a physical runtime edit, `prepareRuntimeMutation()` synchronizes the
-current host state. For SPH, the mutation hook accepts the represented
-common-time fluid state and discards the now-incompatible leading acoustic
-endpoint. It invalidates interval and search caches while retaining the
-accepted particle population and current solver time. The application owns its
-source schedule throughout runtime edits.
+Run physical edits on the solver's owning thread at a synchronization point.
+`prepareRuntimeMutation()` brings the accepted state to the host before an
+edit. SPH invalidates interval and search caches while retaining accepted
+particles and the current solver time. The application owns its source
+schedule throughout runtime edits.
 
 `resetLSParticleVelocities(indices, resetLinear, resetAngular)` changes only the
 selected velocity components; both switches default to `true`. The sphere
@@ -244,16 +254,15 @@ this infrequent refresh includes host reduction/assembly. The new acoustic plan
 starts at the represented time. Generic cache preparation belongs here; event
 definitions, convergence thresholds and archive timelines belong to applications.
 
-These operations intentionally alter the physical state or model. They are not
-claimed to reproduce an uninterrupted unmodified trajectory. An unchanged
-pause/resume continues to use the private-endpoint restoration described in
-section 1 and must not take this mutation path merely to inspect state.
+These operations intentionally alter the physical state or model. A pause at a
+synchronization point retains the current solver and its accepted state.
+Use observation for inspection and reserve runtime mutation for physical edits.
 
 ## Focused verification
 
 The regression suites cover:
 
-- `SPHCPUStateTest` / `SPHStateTest`: analytic current-time positions, nested and throwing observers, output/acoustic misalignment, and continuation across advection intervals;
+- `SPHCPUStateTest` / `SPHStateTest`: synchronized output, nested and throwing observers, and continuation under a fixed synchronization schedule;
 - `SPHCouplingTest`: held torque under rotation, changing-load reaction impulse with a known external-force budget, first-half-kick installation, complete wall kinematics, and non-mutating observations;
 - `SPHRobustnessTest`: invalid-rate latching, approaching particles crossing cells, boundary displacement, and extreme interval conversion.
 
