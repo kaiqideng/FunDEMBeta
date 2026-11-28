@@ -87,15 +87,18 @@ build grid -> count candidates -> prefix sum -> grow contact storage
 ```text
 each acoustic step:
     refresh moving boundaries and apply source constraints
-    -> [advection start: build grids -> free surface -> density reinitialization -> viscous prior force]
+    -> [advection start: build grids -> classify surface and stage density -> commit density and pressure -> viscous prior force]
     -> [other acoustic starts: check fluid displacement and include walls if the boundary moves]
     -> density half step -> position half step -> check fluid displacement -> pressure force
     -> velocity step -> apply constraints -> position half step -> check fluid displacement -> density half step
     -> apply endpoint constraints -> collect hydraulic loads
 ```
 
-`FluidNeighborhood` owns both CUDA grids and the saved build positions.
-The first density half-step at an advection start uses the fresh grids
+`FluidNeighborhood` owns both CUDA grids, the saved build positions, and
+reusable staging storage for one density per fluid particle. The combined
+advection traversal reads old neighbor densities for free-surface classification
+and stages new densities. A second kernel commits density and pressure for
+unconstrained particles. The first density half-step at an advection start uses the fresh grids
 directly. Each displacement check compares the relevant positions with their
 saved values. Invalid references, changed populations or displacement beyond
 half the search skin trigger a grid rebuild. A rebuild within an advection
@@ -108,18 +111,34 @@ Fluid-state and boundary-kinematics reductions share the CPU diagnostic rules.
 Wall reaction uses atomic additions because many fluid particles can
 contribute to one virtual boundary point. Each fluid thread writes its own
 density, pressure, prior force and total force. `launchCollectSPHHydraulicLoads()`
-clears the per-body hydraulic wrench and accumulates its samples' world-frame
-forces and moments at the acoustic update. `launchComposeSPHLoads()` combines
-that wrench with the saved Contact and Bond loads. Ordinary GPU force assembly
-captures those mechanical loads before composition. The external-load hook and
-finalizer run on the same stream after composition, including at an acoustic
-refresh. Hybrid downloads the boundary reaction force array and aggregates its
-owner loads on the host.
+clears the fluid force and torque for each body, then accumulates its
+samples' world-frame forces and moments at the acoustic update. `launchComposeSPHLoads()` reads
+the raw Contact and Bond loads from the LS particle fields and combines
+them with the hydraulic loads in separate applied force and torque arrays.
+The load-control hook receives a device view of those applied fields, and
+the solid velocity kernels read the same arrays. The solver stream orders
+composition, controls and integration. In Hybrid, the GPU reduces virtual-particle forces and
+moments about the uploaded LS reference positions. The transfer supplies
+`LSParticle::position()` as the torque origin for each owner, including fixed
+walls. The host receives one packed force and torque per owner.
+
+`launchAccumulateVirtualParticleVelocity()` evaluates each wall point's
+world velocity at the DEM left endpoint. The first sample writes the
+running sum and the start point velocity, and later samples add to the sum.
+`launchPrepareVirtualParticleKinematics()` publishes the mean velocity and
+computes acceleration from the change between the saved start velocity
+and the ending point velocity over the completed interval. Hybrid computes
+the same kinematics on the host and uploads the fields used by device SPH.
 
 A current-state observation copies the integrated fluid endpoint to the
-host after the solid clock reaches the same time. The caller supplies known
-synchronization boundaries before an acoustic interval starts. Only the
-existing fluid and wall state participates in the observation transfer.
+host after the solid clock reaches the same time. The GPU path transfers
+device LS state and interactions once per newly captured snapshot and reads
+the solid force and torque from the applied arrays. Hybrid
+downloads per-virtual-particle force, viscous prior force and effective volume
+for this view. The caller supplies known synchronization boundaries before
+the interval starts. The wall acceleration
+diagnostic uses the completed interval reference. When no completed interval
+is available, it reports zero.
 
 A derived application may append fluid before a new acoustic interval.
 Device storage preserves the integrated prefix and uploads the new tail.

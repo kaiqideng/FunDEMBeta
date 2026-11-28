@@ -105,10 +105,6 @@ protected:
      */
     virtual bool updateSPHBoundary(bool /*initializing*/, cpu::mode) { return false; }
     virtual bool updateSPHBoundary(gpu::mode, cudaStream_t) { return false; }
-    /** Returns the current prescribed-motion mask in LS owner order, or an empty mask.
-     * Marked owners supply kinematics from their prescribed trajectory. Their solid mass and inertia are retained.
-     */
-    virtual std::vector<unsigned char> prescribedLSMotionMask() const { return {}; }
     /** Declares scheduled boundary motion that may start after initialization. */
     void setSPHBoundaryMotionExpected(bool value) noexcept { SPHBoundaryMotionExpected_ = value; }
     /** Accepts CPU, GPU, and SPH-GPU/LS-CPU Hybrid modes. */
@@ -129,11 +125,10 @@ protected:
     virtual void beforeLSParticleDrift(cpu::mode) {}
     /** Prepares device prescribed motion before the leading fluid interval is evaluated. */
     virtual void beforeLSParticleDrift(gpu::mode, cudaStream_t) {}
-    /** Apply load-dependent operations, such as damping or constraints, after adding external
-     * loads to the composed Contact/Bond and hydraulic loads.
-     */
-    virtual void finalizeLSParticleLoads(cpu::mode) {}
-    virtual void finalizeLSParticleLoads(gpu::mode, cudaStream_t) {}
+    /** Applies external loads and constraints to the result of Contact/Bond plus fluid load assembly. */
+    virtual void applySolidLoadControls(const LSParticleContainer::host_container_type&, std::vector<ForceAndTorque>&) {}
+    /** Receives solid kinematics and the device arrays for the assembled loads. */
+    virtual void applySolidLoadControls(LSParticle::device_type, cudaStream_t) {}
     /** Advances one all-device multirate SPH/LS step. */
     void advanceGPU(Real timeStep) override;
     /** Advances one SPH-device/LS-host multirate step. */
@@ -203,20 +198,8 @@ private:
         int couplingDEMSteps_{0};        ///< Length of the current leading interval, independent of the next acoustic plan.
         int completedDEMSteps_{0};       ///< Completed solid substeps and their complete left-endpoint kinematics.
 
-        /** Resets the clocks and counters. */
-        void resetProgress() noexcept
-        {
-            acoustic_ = {};
-            advection_ = {};
-            maximumFluidVelocity_ = 0.0;
-            maximumFluidAcceleration_ = 0.0;
-            neighborSearchRadius_ = 0.0;
-            timeInAdvectionStep_ = 0.0;
-            couplingDEMSteps_ = 0;
-            completedDEMSteps_ = 0;
-        }
-
         bool couplingActive() const noexcept { return completedDEMSteps_ < couplingDEMSteps_; }
+        Real completedDuration(Real DEMTimeStep) const noexcept { return completedDEMSteps_ * DEMTimeStep; }
 
         /** Advances the advection phase and reports whether its interval has ended. */
         bool advanceAdvectionPhase(Real timeStep) noexcept
@@ -241,66 +224,78 @@ private:
 
     /** Retains accepted owner-local virtual particles, appends new owners, and refreshes shared SPH state. */
     void initializeSPHState();
-    /** Creates host neighborhoods and initializes host fluid state. */
+    /** Initializes fluid state and loads for the selected backend. */
     void initializeSPH(cpu::mode);
-    /** Shared host-solid KDK schedule for CPU and Hybrid fluid backends. */
-    void advanceHostParticles(Real timeStep);
-    /** Completes one host SPH and LS force assembly. */
+    void initializeSPH(gpu::mode, cudaStream_t stream);
+    /** Shared solid KDK schedule, with host or device integration. */
+    template <bool Host> void advanceSolidStep(Real timeStep, cudaStream_t stream);
     void assembleForceAndTorque(Real historyTimeStep, cpu::mode);
-    /** Completes one device SPH and LS force assembly. */
     void assembleForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_t stream);
-    /** Composes LS loads, optionally saving the newly assembled Contact/Bond loads. */
-    void applyLSParticleLoads(cpu::mode, bool captureBase);
-    /** Device counterpart, including external loads and finalization. */
-    void applyLSParticleLoads(gpu::mode, cudaStream_t stream, bool captureBase);
+    void applyLSParticleLoads(cpu::mode);
+    void applyLSParticleLoads(gpu::mode, cudaStream_t stream);
+    void kickSolid(Real halfTimeStep, cpu::mode);
+    void kickSolid(Real halfTimeStep, gpu::mode, cudaStream_t stream);
+    /** Exchanges the host Contact/Bond fields with applied loads during a reversible observation. */
+    void swapHostSolidLoads() noexcept;
     /** Saves host integration buffers and exposes a synchronized endpoint view. */
     void captureSPHState(cudaStream_t stream, SnapshotUse use);
     /** Restores host integration buffers without updating the device. */
     void restoreSPHState() noexcept;
     /** Computes a leading acoustic interval and assembles the total load for its first solid kick. */
     void beginSPHInterval(cudaStream_t stream);
+    int planSPHInterval(cudaStream_t stream);
     void requireCompletedSPHStep() const;
-    /** Allocates and uploads device fluid and boundary dependencies. */
-    void initializeSPHDevice(cudaStream_t stream);
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    void collectHydraulicLoads(gpu::mode, cudaStream_t stream);
+#endif
     /** Starts a host advection interval by rebuilding neighborhoods and density. */
     void prepareSPHAdvectionStep(cpu::mode);
     /** Starts a device advection interval by rebuilding grids and density. */
     void prepareSPHAdvectionStep(gpu::mode, cudaStream_t stream);
-    /** Invalidates only search caches, without changing fluid phase or forces. */
-    void invalidateSPHNeighborhood() noexcept { neighborhood_.invalidate(); }
     /** Refreshes searches, density and viscous forces after population or boundary quadrature changes. */
     void invalidateSPHAdvection() noexcept
     {
-        invalidateSPHNeighborhood();
+        neighborhood_.invalidate();
         stepState_.timeInAdvectionStep_ = 0.0;
     }
     /** Rebuilds host neighbors only when motion has exhausted the search skin. */
     void ensureSPHNeighborhood(cpu::mode, bool checkBoundary);
     /** Rebuilds device grids only when motion has exhausted the search skin. */
     void ensureSPHNeighborhood(gpu::mode, cudaStream_t stream, bool checkBoundary);
+    /** Updates boundary/source state and checks the acoustic-start neighborhood. */
+    template <bool Host> void prepareFluidAcousticStep(Real start, cudaStream_t stream);
+    template <bool Host> void applyFluidConstraints(Real representedTime, bool acceptedStart, cudaStream_t stream);
+    template <bool Host> void driftFluid(Real halfStep, cudaStream_t stream);
     /** Shares the DKD and load evaluation schedule across CPU and CUDA. */
     template <bool Host> void advanceSPH(Real interval, cudaStream_t stream = nullptr);
-    void advanceCouplingInterval(Real interval, cpu::mode);
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    void advanceDeviceCouplingInterval(Real interval, cudaStream_t stream);
-#endif
-    /** Updates the acoustic limit from host state statistics. */
-    void updateSPHAcousticTimeStep(cpu::mode);
-    /** Updates the acoustic limit from device-reduced state statistics. */
-    void updateSPHAcousticTimeStep(gpu::mode, cudaStream_t stream);
-    /** Checks reduced state and computes the common acoustic limit and quantized duration. */
-    void updateSPHAcousticTimeStep(const FluidStateStatistics& statistics);
+    /** Updates the SPH time limits from host state statistics. */
+    void updateSPHTimeSteps(cpu::mode, bool startAdvection);
+    /** Updates the SPH time limits from device-reduced state statistics. */
+    void updateSPHTimeSteps(gpu::mode, cudaStream_t stream, bool startAdvection);
+    /** Quantizes the acoustic step against the updated or remaining advection interval. */
+    void updateSPHTimeSteps(const FluidStateStatistics& statistics, bool startAdvection);
     /** Computes the shared advection search radius from fluid and boundary extrema. */
     void updateSPHNeighborSearchRadius(const BoundaryMotionStatistics& boundaryStatistics);
-    /** Updates the advection limit from cached extrema and fluid properties. */
-    void updateSPHAdvectionTimeStep();
-    /** Quantizes an acoustic limit to an integer multiple of the DEM step. */
-    void setSPHAcousticTimeStepFromLimit(Real maximumTimeStep);
     Fluid fluid_;
     virtualParticleContainer virtualParticles_;             ///< Persistent owner-local LS virtual particles, ordered by owner.
     FluidNeighborhood neighborhood_;                       ///< CPU lists, CUDA grids and search reference positions.
     std::vector<SPHParticleVTUField> SPHParticleVTUFields_; ///< Optional SPH output fields.
-    virtualParticleCoupling virtualParticleCoupling_;       ///< Host aggregation by LS owner.
+    VirtualParticleMotion boundaryMotion_;
+    FluidForceAndTorqueContainer hydraulicLoads_;                         ///< Held fluid force and torque for each LS owner.
+    AppliedLoadContainer appliedLoads_;                       ///< Final force and torque for the solid half kick.
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    class HybridTorqueOrigins
+    {
+    public:
+        const Vec3* upload(const LSParticleContainer::host_container_type& solids, cudaStream_t stream);
+        double deviceMemoryGB() const noexcept { return static_cast<double>(capacity_) * sizeof(Vec3) / (1024.0 * 1024.0 * 1024.0); }
+
+    private:
+        host_device_detail::deviceArray<Vec3> positions_;
+        std::size_t capacity_{0};
+    };
+    HybridTorqueOrigins hybridTorqueOrigins_;
+#endif
     math::periodicDomain SPHPeriodicDomain_{};              ///< Neighbor images; integration keeps continuous physical coordinates.
     StepState stepState_;                             ///< Mutable multirate integration state.
     bool stepInProgress_{false};                            ///< Stays true after an unsuccessful step; partial states cannot be resumed or observed.

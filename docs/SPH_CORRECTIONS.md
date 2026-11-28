@@ -34,9 +34,12 @@ required synchronization point. Source transitions may shorten the interval.
 
 `observeCurrentState(callback)`, immediate native output and physical runtime
 edits require a synchronization point. Every observation uses the integrated
-fluid endpoint. The temporary host view evaluates source constraints and
-presents current virtual-wall geometry and averaged boundary acceleration.
-Startup uses instantaneous kinematics. Nested output shares the same view.
+fluid endpoint. The temporary host view exposes the solid force and torque
+used for integration, evaluates source constraints and presents the current
+virtual-wall geometry. Wall acceleration uses the
+completed interval's endpoint velocity difference. Before a first completed
+interval, wall velocity comes from the current owner and acceleration is zero.
+Nested output shares the same view.
 Host buffers are restored after the callback, including when it throws.
 
 An interactive application supplies known frame steps, run limits and event
@@ -57,50 +60,68 @@ Affected code: `src/interaction/sphInteraction.h`, `src/interaction/sphInteracti
 
 CPU, GPU, and Hybrid hold the newly evaluated world force **and world torque** in a per-LS-body array throughout the following solid interval. The fluid reaction is summed from the virtual particles once per acoustic interval, using each particle's lever arm at evaluation time.
 
-`LSBoundaryLoads` stores a mechanical wrench and a hydraulic wrench for each
-LS owner. Each wrench holds force and world-frame torque. Solid force assembly
-clears the body accumulators, evaluates Contacts and Bonds, and saves their
-mechanical contribution in the same per-owner pass that adds the held fluid
-reaction. It evaluates external forces and torques through
-`addLSParticleExternalForceAndTorque()` and calls
-`finalizeLSParticleLoads()` for damping and constraints.
+`hydraulicLoads_` stores the held world force and torque per LS owner.
+Ordinary solid force assembly clears the LS particle accumulators and writes
+the raw Contact and Bond force and torque into them. `appliedLoads_` holds
+the sum of the mechanical and hydraulic loads after external-load controls.
+The solid half kicks read this applied force and torque.
 
-At an acoustic boundary, the newly evaluated pressure and held viscous
-reactions provide the new hydraulic wrench. The solver combines it with the
-saved mechanical wrench and evaluates the external-load hook and finalizer
-again before the first solid half kick. Both hooks start from freshly composed
-inputs. External-load evaluation can repeat at the same solid time, so it
-must leave persistent history unchanged. Contact and Bond histories advance
-on the ordinary solid schedule. Gravity enters integration separately.
+The fluid completes the new acoustic step before the first solid half kick.
+Its pressure and viscous reactions give the new hydraulic load. The solver
+combines it with the current LS particle accumulators, which hold the Contact
+and Bond results evaluated at the same solid pose. The
+`applySolidLoadControls()` hook receives that fresh combination for external
+force, damping and constraint projection. It may run twice at one solid time,
+so update persistent history on the ordinary solid schedule. Gravity enters
+integration separately.
 
 | Mode | Wall reaction reduction |
 | --- | --- |
 | CPU | The host sums each owner's contiguous virtual-particle range. |
 | GPU | Device kernels sum sample forces and their moments about each owner. |
-| Hybrid | Host boundary kinematics are uploaded when needed. Virtual-particle forces return to the host for reduction by owner. |
+| Hybrid | The GPU sums forces and moments about the uploaded LS reference positions and returns one force and torque per owner to the host. Each LS reference position is its torque origin, including for fixed walls. |
 
 The owner load buffer holds the reduced torque. Each wall sample keeps
 the reaction force used to form the moment.
 
 ## 3. Complete, consistently timed wall kinematics
 
-Affected code: SPHDEM `advanceCPU`, `advanceGPU`, `advanceHybrid`, and virtual-boundary kinematics sampling.
+Affected code includes SPHDEM `advanceSolidStep` and the host and CUDA
+virtual-particle accumulation and projection.
 
-At an acoustic boundary, prescribed-motion preparation runs before fluid evaluation. Virtual geometry is then refreshed from the current solid position and orientation. Boundary velocity and acceleration use averages accumulated over the preceding completed solid interval; startup uses instantaneous kinematics because no completed interval exists. This is an explicit, lagged boundary treatment, not a jointly implicit or exact midpoint fluid-solid solve.
+At an acoustic boundary, the solver refreshes virtual-particle positions and
+normals from the solid poses. The wall velocity supplied to the fluid remains
+the average of the left-endpoint point velocities over the preceding solid
+interval. Each virtual particle with body-frame position `r_local` has
+world velocity `v_point = V + omega × (R * r_local)`, using its owner's
+translation velocity `V`, world angular velocity `omega`, and orientation `R`.
 
-For unconstrained finite-mass solids, the solver samples kinematics at
-each solid substep's left endpoint before the first velocity kick or force
-clearing. The sample uses the load assembled for that kick, including Contacts,
-Bonds, the held fluid reaction and external loads after finalization.
-Continuously prescribed motion and infinite-mass motion use differences of
-sampled world velocities. Before a first velocity difference is available,
-a prescribed owner supplies the centripetal term from its angular velocity.
-This classification applies to individual LS owners and preserves their solid
-mass, inertia and hydraulic reaction.
+When moving boundaries are present, each virtual particle evaluates
+`v_point` before the first KDK half kick of every DEM step. The first
+left-endpoint sample sets both its running velocity sum and its acoustic
+start velocity. Later samples add to the same sum. The acoustic projection
+divides each point's sum by the number of completed DEM steps.
+
+The solver evaluates the end point velocity from the completed solid state.
+For a completed interval
+of `N` solid steps, the virtual-particle acceleration is
+`(v_point,end - v_point,start) / (N * DEM_dt)`. The denominator uses the actual
+interval duration, including intervals shortened by output, event or source
+boundaries. The same calculation applies to force-driven and prescribed LS
+owners. Both translational and rotational effects are included through the
+endpoint velocities.
+
+At startup and after a deliberate kinematic change, the solver begins a new
+reference. Before any complete interval is available it supplies the current
+point velocity and zero acceleration. This keeps an event transition or
+explicit velocity reset from appearing as a wall acceleration. Fixed walls
+remain at zero velocity and acceleration. The resulting averages describe the
+preceding interval and enter an explicit, lagged coupling update.
 
 ## 4. Hydraulic impulse over one acoustic interval
 
-Affected code: SPHDEM `beginSPHInterval`, the shared `advanceSPH` stage sequence, the solid KDK advance, and boundary force and torque accumulation.
+Affected code: SPHDEM `beginSPHInterval`, the shared `advanceSPH` and
+`advanceSolidStep` sequences, and boundary force and torque accumulation.
 
 Let `H = N * delta_t` and let `F` be the fluid reaction collected from that leading SPH interval. Both solid velocity half kicks of every substep use that same hydraulic force:
 
@@ -130,9 +151,12 @@ Affected code: `src/interaction/sphInteraction.h`, `src/interaction/sphInteracti
 the CUDA displacement reduction, and the SPH advection and acoustic stages.
 
 `FluidNeighborhood` owns the CPU neighbor rows, the CUDA fluid and wall
-grids, and their build reference positions. Each advection interval builds the
-search after updating the boundary pose and applying source constraints. Its
-first density half-step uses the fresh search directly. Other acoustic starts
+grids, their build reference positions, and the reusable density work buffer.
+Each advection interval builds the search after updating the boundary pose and
+applying source constraints. A single neighbor traversal classifies the free
+surface from the old densities and stages new unconstrained densities.
+A separate pass commits the new densities and pressures. The first density
+half-step uses the fresh search directly. Other acoustic starts
 check fluid positions and include the wall positions when the boundary can
 move. After each DKD half drift, only fluid positions need a displacement
 check. Wall positions stay fixed through both half drifts and have already
@@ -147,12 +171,16 @@ trigger a rebuild. Displacement checks still reject nonfinite coordinates.
 A search-only rebuild preserves density,
 viscous prior force and the advection phase. Physical kernel support remains
 `2h`. CPU uses a parallel reduction and CUDA reduces on the supplied stream.
-Reported device memory includes both grids and their saved reference positions.
+Reported device memory includes both grids, their saved reference positions,
+and the staged-density buffer.
 
 ## 7. Safe intervals and application-defined SPH sources
 
 The solver caps acoustic and advection interval ratios to positive values
 representable as `int`. The cap preserves the computed stability limit.
+The next acoustic interval is quantized once after applying the acoustic limit
+and the applicable advection limit or remaining advection duration. The
+planned advection duration stays fixed until the next advection interval.
 A relative tolerance compares the DEM time step and stability limits, including
 at very small acoustic time scales.
 
@@ -172,8 +200,8 @@ stages skip their own density updates.
 
 The host and device `updateSPHBoundary()` hooks let applications change
 effective wall quadrature. Reporting a change restarts advection preparation,
-including viscous prior force. The solver then overwrites the per-owner
-hydraulic wrench with the reaction from the updated quadrature.
+including viscous prior force. The solver then replaces each owner's fluid force
+and torque with the reaction from the updated quadrature.
 
 ## 8. Optional minimum-image SPH neighbors
 
@@ -241,17 +269,20 @@ in order and remaps owner indices. A legal explicit spacing or smoothing-length
 change invalidates the old discretization before the next initialization.
 
 World positions and normals are refreshed from each current rigid owner pose.
-The boundary hook updates active sample volumes during initialization.
-CPU and Hybrid allocate storage for per-sample motion averages when the
-first moving-boundary sample is accumulated. Instantaneous preparation
-uses the owner state directly. Initialization releases the motion sums
-independently of the per-owner force and torque fields.
+The boundary hook updates active virtual-particle volumes during initialization.
+After runtime initialization, the first DEM left-endpoint sample starts
+each wall point's new velocity sum and reference. The next acceleration
+difference therefore measures motion from the new state after a velocity
+reset or kinematic event change. Force and torque live in separate
+per-owner storage.
 The solver refreshes owner mappings, SPH neighborhoods, coupling references and
 current forces. Contact history is held fixed and Bond damage evolution is
-disabled during the zero-history-time force refresh. GPU/Hybrid upload the
-accepted host samples and fluid state and rebuild their required search storage;
-this infrequent refresh includes host reduction/assembly. The new acoustic plan
-starts at the represented time. Generic cache preparation belongs here; event
+disabled during the zero-history-time force refresh. GPU and Hybrid upload
+the accepted host samples and fluid state, rebuild their searches and reduce
+the fluid reaction on the device. The mechanical refresh runs on the host.
+In GPU mode, refreshed LS kinematics and raw mechanical loads return to the
+device before composition and load controls. The new acoustic plan starts at
+the represented time. Generic cache preparation belongs here; event
 definitions, convergence thresholds and archive timelines belong to applications.
 
 These operations intentionally alter the physical state or model. A pause at a

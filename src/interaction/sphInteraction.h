@@ -38,7 +38,7 @@ struct BoundaryMotionStatistics {
     int invalidValueCount_{0};            ///< Number of invalid virtual particles.
 };
 
-FUNDEM_MATH_HD inline BoundaryMotionStatistics evaluateBoundaryMotionStatistics(
+FUNDEM_MATH_HD inline BoundaryMotionStatistics evaluateMotionStatistics(
     const math::Vec3& velocity,
     const math::Vec3& acceleration) noexcept
 {
@@ -57,7 +57,7 @@ FUNDEM_MATH_HD inline FluidStateStatistics evaluateFluidStateStatistics(
     math::Real densityRate,
     const math::Vec3& position) noexcept
 {
-    const auto kinematics = evaluateBoundaryMotionStatistics(velocity, acceleration);
+    const auto kinematics = evaluateMotionStatistics(velocity, acceleration);
     const bool validDensity = math::isFinite(density);
     const math::Real finiteDensity = validDensity ? density : 0.0;
     const bool validState = kinematics.invalidValueCount_ == 0 && validDensity &&
@@ -120,6 +120,7 @@ public:
         double memory = positions_.deviceMemoryGB();
 #if FUNDEM_HAS_CUDA
         memory += fluidGrid_.deviceMemoryGB() + wallGrid_.deviceMemoryGB();
+        memory += static_cast<double>(deviceAdvectionDensityCapacity_) * sizeof(math::Real) / (1024.0 * 1024.0 * 1024.0);
 #endif
         return memory;
     }
@@ -134,12 +135,27 @@ public:
                    const math::periodicDomain& periodicDomain = {});
     NeighborRange fluidNeighbors(int particleIndex) const noexcept { return fluidNeighbors_.range(particleIndex); }
     NeighborRange wallNeighbors(int particleIndex) const noexcept { return wallNeighbors_.range(particleIndex); }
+    /** Reserves staged densities until the complete surface pass has read the old values. */
+    math::Real* hostAdvectionDensities(std::size_t count)
+    {
+        advectionDensities_.resize(count);
+        return advectionDensities_.data();
+    }
 
 #if FUNDEM_HAS_CUDA
     spatialGridContainer& fluidGrid() noexcept { return fluidGrid_; }
     const spatialGridContainer& fluidGrid() const noexcept { return fluidGrid_; }
     spatialGridContainer& wallGrid() noexcept { return wallGrid_; }
     const spatialGridContainer& wallGrid() const noexcept { return wallGrid_; }
+    math::Real* deviceAdvectionDensities(std::size_t capacity)
+    {
+        if (capacity > deviceAdvectionDensityCapacity_)
+        {
+            deviceAdvectionDensities_.allocate(capacity);
+            deviceAdvectionDensityCapacity_ = capacity;
+        }
+        return deviceAdvectionDensities_.data();
+    }
     /** Captures device positions on the same stream as the grid build. */
     void captureDevice(const SPHParticleContainer& particles, const virtualParticleContainer& walls, cudaStream_t stream);
 #endif
@@ -169,84 +185,74 @@ private:
 
     NeighborList fluidNeighbors_;
     NeighborList wallNeighbors_;
+    std::vector<math::Real> advectionDensities_;
 #if FUNDEM_HAS_CUDA
     spatialGridContainer fluidGrid_;
     spatialGridContainer wallGrid_;
+    host_device_detail::deviceArray<math::Real> deviceAdvectionDensities_;
+    std::size_t deviceAdvectionDensityCapacity_{0};
 #endif
     NeighborReferencePositionContainer positions_; ///< Fluid positions followed by wall positions.
     bool valid_{false};                     ///< Whether reference positions match the cached search.
 };
 
-/** Paired world force and torque, transferred and cleared together. */
-struct Wrench {
+/** Paired world force and torque. */
+struct ForceAndTorque {
     math::Vec3 force_{math::Vec3::zero()};
     math::Vec3 torque_{math::Vec3::zero()};
+
+    const math::Vec3& force() const noexcept { return force_; }
+    const math::Vec3& torque() const noexcept { return torque_; }
+    void addForce(const math::Vec3& force) noexcept { force_ += force; }
+    void addTorque(const math::Vec3& torque) noexcept { torque_ += torque; }
+    void setForce(const math::Vec3& force) noexcept { force_ = force; }
+    void setTorque(const math::Vec3& torque) noexcept { torque_ = torque; }
+
+    struct forceField { inline static constexpr auto member = &ForceAndTorque::force_; };
+    struct torqueField { inline static constexpr auto member = &ForceAndTorque::torque_; };
+    using DeviceLayout = deviceLayout<forceField, torqueField>;
 };
-static_assert(std::is_standard_layout_v<Wrench> && sizeof(Wrench) == 2 * sizeof(math::Vec3));
+static_assert(std::is_standard_layout_v<ForceAndTorque> && sizeof(ForceAndTorque) == 2 * sizeof(math::Vec3));
+using AppliedLoadContainer = hostAoSDeviceSoA<ForceAndTorque, ForceAndTorque::DeviceLayout>;
 
-/** Holds the independent Contact/Bond and hydraulic wrenches of one LS body. */
-struct LSBoundaryLoads {
-    Wrench base_;
-    Wrench hydraulic_;
-
-    struct baseField { inline static constexpr auto member = &LSBoundaryLoads::base_; };
-    struct hydraulicField { inline static constexpr auto member = &LSBoundaryLoads::hydraulic_; };
-    using DeviceLayout = deviceLayout<baseField, hydraulicField>;
+/** Stores the fluid force and torque as one device field. */
+struct PackedForceAndTorque {
+    ForceAndTorque value_;
+    struct valueField { inline static constexpr auto member = &PackedForceAndTorque::value_; };
+    using DeviceLayout = deviceLayout<valueField>;
 };
-using LSBoundaryLoadContainer = hostAoSDeviceSoA<LSBoundaryLoads, LSBoundaryLoads::DeviceLayout>;
+static_assert(sizeof(PackedForceAndTorque) == sizeof(ForceAndTorque));
+using FluidForceAndTorqueContainer = hostAoSDeviceSoA<PackedForceAndTorque, PackedForceAndTorque::DeviceLayout>;
 
-/** Owns host-side virtual-particle kinematics and per-LS-owner loads for both backends. */
-class virtualParticleCoupling
+/** Combines mechanical and hydraulic loads for the next kick. */
+void composeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
+                     AppliedLoadContainer& appliedLoads);
+
+/** Tracks virtual-particle motion and the ranges grouped by LS owner. */
+class VirtualParticleMotion
 {
 public:
     using Vec3 = math::Vec3;
 
-    /** Releases owner mappings and accumulator state while retaining the configured motion mask. */
     void reset() noexcept;
-    /** Selects finite-mass owners whose virtual particles follow imposed motion. */
-    void setPrescribedMotionMask(std::vector<unsigned char> mask, std::size_t ownerCount);
-    bool isMotionPrescribed(int ownerIndex) const noexcept;
-    /** Builds owner ranges and current kinematics from local virtual particles grouped by LS owner. */
-    void initialize(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity);
-    /** Accumulates complete left-endpoint LS kinematics before force assembly clears the loads. */
-    void accumulateKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, math::Real timeStep = 0.0);
-    /** Starts the prescribed-motion difference at the complete initialized endpoint. */
-    void resetKinematicsReference(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles);
-    /** Refreshes the current boundary pose, using completed-interval averages or instantaneous kinematics when @p completedDEMSteps is zero. */
-    void prepareKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int completedDEMSteps);
+    /** Builds grouped owner ranges and publishes startup kinematics. */
+    void initialize(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles);
+    /** Saves the first DEM left-endpoint velocity and accumulates later samples. */
+    void accumulateVelocity(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, bool firstStep);
+    /** Publishes endpoint geometry, mean velocity and the completed interval's velocity difference. */
+    void prepareKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles,
+                           int completedDEMSteps, math::Real intervalDuration);
     /** Reduces virtual-particle reaction forces and torques by LS owner. */
-    void collectForceAndTorque(const virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles);
+    void collectForceAndTorque(const virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles,
+                               FluidForceAndTorqueContainer& hydraulicLoads) const;
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    /** Uploads the current owner mask before launching device kinematics. */
-    void uploadPrescribedMotionMask(cudaStream_t stream);
-    const unsigned char* devicePrescribedMotionMask() const noexcept { return devicePrescribedMotionMask_.data(); }
-    /** Averages host kinematics and uploads only the fields required by device SPH. */
-    void prepareDeviceKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int completedDEMSteps, cudaStream_t stream);
-    /** Downloads the boundary force field and reduces it through the common host owner mapping. */
-    void copyForceAndTorqueFromDevice(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, cudaStream_t stream);
+    /** Averages host kinematics and uploads only the fields required by Hybrid SPH. */
+    void prepareDeviceKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles,
+                                 int completedDEMSteps, math::Real intervalDuration, cudaStream_t stream);
 #endif
-    /** Combines Contact/Bond and held fluid loads, optionally capturing the current Contact/Bond loads first. */
-    void composeLoads(LSParticleContainer& LSParticles, bool captureBase = false);
-    LSBoundaryLoadContainer& ownerLoads() noexcept { return ownerLoads_; }
-    const LSBoundaryLoadContainer& ownerLoads() const noexcept { return ownerLoads_; }
-    double deviceMemoryGB() const noexcept;
-    /** Clears kinematic sums while retaining the owner mapping and previous virtual-particle velocities. */
-    void clearKinematics() noexcept;
 
 private:
-    struct VirtualParticleMotion
-    {
-        Vec3 velocitySum_{Vec3::zero()};
-        Vec3 accelerationSum_{Vec3::zero()};
-    };
-    std::vector<int> ownerOffsets_;     ///< Virtual-particle ranges grouped by LS owner.
-    std::vector<VirtualParticleMotion> motion_;  ///< Velocity and acceleration sums per virtual particle.
-    LSBoundaryLoadContainer ownerLoads_; ///< World DEM and SPH loads per LS owner.
-    std::vector<unsigned char> prescribedMotionMask_; ///< Nonzero for owners with imposed motion.
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    host_device_detail::deviceArray<unsigned char> devicePrescribedMotionMask_;
-    std::size_t devicePrescribedMotionCount_{0};
-#endif
+    std::vector<int> ownerOffsets_; ///< Virtual-particle ranges grouped by LS owner.
 };
 
 } // namespace fundem
@@ -257,10 +263,8 @@ namespace fundem::cpu
 /** Resets forces and density rate, and computes pressure from the current density. */
 void initializeSPHParticles(SPHParticleContainer& particles, math::Real referenceDensity, math::Real soundSpeed);
 
-/** Marks free-surface particles from kernel-support deficiency. */
-void updateSPHFreeSurface(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
-/** Reinitializes density using the current fixed neighborhood. */
-void reinitializeSPHDensity(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
+/** Classifies the free surface using old densities and reinitializes unconstrained densities. */
+void prepareSPHDensityAndFreeSurface(FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
 /** Advances density and pressure by one acoustic substep. */
 void updateSPHDensity(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters, math::Real timeStep);
 /** Evaluates viscosity, gravity-independent prior force, and wall reaction. */

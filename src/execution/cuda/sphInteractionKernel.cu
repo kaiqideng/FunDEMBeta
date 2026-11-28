@@ -69,7 +69,7 @@ struct readBoundaryMotion {
 
     __host__ __device__ BoundaryMotionStatistics operator()(int index) const noexcept
     {
-        return evaluateBoundaryMotionStatistics(velocity_[index], acceleration_[index]);
+        return evaluateMotionStatistics(velocity_[index], acceleration_[index]);
     }
 };
 
@@ -90,38 +90,23 @@ struct ConstVirtualParticleDeviceView {
     const math::Vec3* acceleration_{nullptr};
 };
 
-struct ConstLSParticleDeviceView {
-    const math::Vec3* position_{nullptr};
-    const math::Quaternion* orientation_{nullptr};
-    const math::Vec3* velocity_{nullptr};
-    const math::Vec3* angularVelocity_{nullptr};
-    const math::Vec3* force_{nullptr};
-    const math::Vec3* torque_{nullptr};
-    const math::Real* inverseMass_{nullptr};
-    const math::Mat3* inertiaTensor_{nullptr};
-    const math::Mat3* inverseInertiaTensor_{nullptr};
+struct ConstLSParticleKinematicsView {
+    const math::Quaternion* orientation_;
+    const math::Vec3* velocity_;
+    const math::Vec3* angularVelocity_;
+
+    __device__ math::Vec3 pointVelocity(int owner, const math::Vec3& localPosition) const noexcept
+    {
+        const auto leverArm = math::rotateUnit(orientation_[owner], localPosition);
+        return execution::calculateVirtualParticleVelocity(velocity_[owner], angularVelocity_[owner], leverArm);
+    }
 };
 
-ConstVirtualParticleDeviceView makeVirtualParticleDeviceView(const virtualParticleContainer& particles) noexcept
+ConstLSParticleKinematicsView makeLSParticleKinematicsView(const LSParticleContainer& particles) noexcept
 {
-    return {particles.device<virtualParticle::volumeField>(),
-            particles.device<pointMass::positionField>(),
-            particles.device<virtualParticle::normalField>(),
-            particles.device<pointMass::velocityField>(),
-            particles.device<virtualParticle::accelerationField>()};
-}
-
-ConstLSParticleDeviceView makeLSParticleDeviceView(const LSParticleContainer& particles) noexcept
-{
-    return {particles.device<rigidBody::positionField>(),
-            particles.device<rigidBody::orientationField>(),
+    return {particles.device<rigidBody::orientationField>(),
             particles.device<rigidBody::velocityField>(),
-            particles.device<rigidBody::angularVelocityField>(),
-            particles.device<rigidBody::forceField>(),
-            particles.device<rigidBody::torqueField>(),
-            particles.device<rigidBody::inverseMassField>(),
-            particles.device<rigidBody::inertiaTensorField>(),
-            particles.device<rigidBody::inverseInertiaTensorField>()};
+            particles.device<rigidBody::angularVelocityField>()};
 }
 
 class uniformSpatialGridSearch
@@ -215,220 +200,165 @@ private:
     bool cellValid_{true};
 };
 
-__global__ void accumulateVirtualParticleKinematicsKernel(virtualParticle::device_type virtualParticles,
-                                                          ConstLSParticleDeviceView LSParticles,
-                                                          math::Vec3 gravity,
-                                                          math::Real timeStep,
-                                                          const unsigned char* prescribedOwners)
-{
-    const int virtualParticleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (virtualParticleIndex >= virtualParticles.size_)
-    {
-        return;
-    }
-    const int ownerIndex = virtualParticles.ownerLSParticleIndex_[virtualParticleIndex];
-    const math::Real inverseMass = prescribedOwners && prescribedOwners[ownerIndex] != 0 ? 0.0 : LSParticles.inverseMass_[ownerIndex];
-    if (inverseMass <= 0.0 && timeStep > 0.0)
-    {
-        const math::Vec3 leverArm = math::rotateUnit(LSParticles.orientation_[ownerIndex], virtualParticles.localPosition_[virtualParticleIndex]);
-        const math::Vec3 velocity = execution::calculateVirtualParticleVelocity(LSParticles.velocity_[ownerIndex], LSParticles.angularVelocity_[ownerIndex], leverArm);
-        execution::accumulatePrescribedSPHKinematics(virtualParticles.velocity_[virtualParticleIndex],
-                                                     virtualParticles.acceleration_[virtualParticleIndex],
-                                                     virtualParticles.previousKinematicsVelocity_[virtualParticleIndex],
-                                                     velocity,
-                                                     timeStep);
-        return;
-    }
-    execution::accumulateVirtualParticleVelocityAndAcceleration(virtualParticles.velocity_[virtualParticleIndex],
-                                                                virtualParticles.acceleration_[virtualParticleIndex],
-                                                                virtualParticles.localPosition_[virtualParticleIndex],
-                                                                LSParticles.orientation_[ownerIndex],
-                                                                LSParticles.velocity_[ownerIndex],
-                                                                LSParticles.angularVelocity_[ownerIndex],
-                                                                LSParticles.force_[ownerIndex],
-                                                                LSParticles.torque_[ownerIndex],
-                                                                inverseMass,
-                                                                LSParticles.inertiaTensor_[ownerIndex],
-                                                                LSParticles.inverseInertiaTensor_[ownerIndex],
-                                                                gravity);
-}
-
-__global__ void resetVirtualParticleKinematicsReferenceKernel(virtualParticle::device_type virtualParticles, ConstLSParticleDeviceView LSParticles)
+__global__ void accumulateVirtualParticleVelocityKernel(virtualParticle::device_type virtualParticles,
+                                                         ConstLSParticleKinematicsView LSParticles,
+                                                         bool firstStep)
 {
     const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (index >= virtualParticles.size_)
         return;
-    const int owner = virtualParticles.ownerLSParticleIndex_[index];
-    const math::Vec3 leverArm = math::rotateUnit(LSParticles.orientation_[owner], virtualParticles.localPosition_[index]);
-    virtualParticles.previousKinematicsVelocity_[index] =
-        execution::calculateVirtualParticleVelocity(LSParticles.velocity_[owner], LSParticles.angularVelocity_[owner], leverArm);
-}
 
-__global__ void prepareVirtualParticleKinematicsKernel(virtualParticle::device_type virtualParticles,
-                                                       ConstLSParticleDeviceView LSParticles,
-                                                       math::Vec3 gravity,
-                                                       int completedDEMSteps,
-                                                       const unsigned char* prescribedOwners)
-{
-    const int virtualParticleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (virtualParticleIndex >= virtualParticles.size_)
+    const int owner = virtualParticles.ownerLSParticleIndex_[index];
+    const auto velocity = LSParticles.pointVelocity(owner, virtualParticles.localPosition_[index]);
+    if (firstStep)
     {
-        return;
-    }
-    const int ownerIndex = virtualParticles.ownerLSParticleIndex_[virtualParticleIndex];
-    execution::calculateVirtualParticlePositionAndNormal(virtualParticles.position_[virtualParticleIndex],
-                                                         virtualParticles.normal_[virtualParticleIndex],
-                                                         virtualParticles.localPosition_[virtualParticleIndex],
-                                                         virtualParticles.localNormal_[virtualParticleIndex],
-                                                         LSParticles.position_[ownerIndex],
-                                                         LSParticles.orientation_[ownerIndex]);
-    if (completedDEMSteps > 0)
-    {
-        const math::Real inverseCompletedDEMSteps = 1.0 / math::Real(completedDEMSteps);
-        virtualParticles.velocity_[virtualParticleIndex] *= inverseCompletedDEMSteps;
-        virtualParticles.acceleration_[virtualParticleIndex] *= inverseCompletedDEMSteps;
+        virtualParticles.acousticStartVelocity_[index] = velocity;
+        virtualParticles.velocity_[index] = velocity;
     }
     else
     {
-        virtualParticles.velocity_[virtualParticleIndex] = math::Vec3::zero();
-        virtualParticles.acceleration_[virtualParticleIndex] = math::Vec3::zero();
-        const math::Real inverseMass = prescribedOwners && prescribedOwners[ownerIndex] != 0 ? 0.0 : LSParticles.inverseMass_[ownerIndex];
-        execution::accumulateVirtualParticleVelocityAndAcceleration(virtualParticles.velocity_[virtualParticleIndex],
-                                                                    virtualParticles.acceleration_[virtualParticleIndex],
-                                                                    virtualParticles.localPosition_[virtualParticleIndex],
-                                                                    LSParticles.orientation_[ownerIndex],
-                                                                    LSParticles.velocity_[ownerIndex],
-                                                                    LSParticles.angularVelocity_[ownerIndex],
-                                                                    LSParticles.force_[ownerIndex],
-                                                                    LSParticles.torque_[ownerIndex],
-                                                                    inverseMass,
-                                                                    LSParticles.inertiaTensor_[ownerIndex],
-                                                                    LSParticles.inverseInertiaTensor_[ownerIndex],
-                                                                    gravity);
+        virtualParticles.velocity_[index] += velocity;
     }
 }
 
-__global__ void collectSPHHydraulicLoadsKernel(Wrench* hydraulicLoads,
+__global__ void prepareVirtualParticleKinematicsKernel(virtualParticle::device_type virtualParticles,
+                                                       ConstLSParticleKinematicsView LSParticles,
+                                                       const math::Vec3* ownerPositions,
+                                                       int completedDEMSteps,
+                                                       math::Real intervalDuration)
+{
+    const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (index >= virtualParticles.size_)
+        return;
+
+    const int owner = virtualParticles.ownerLSParticleIndex_[index];
+    const auto orientation = LSParticles.orientation_[owner];
+    const auto leverArm = math::rotateUnit(orientation, virtualParticles.localPosition_[index]);
+    virtualParticles.position_[index] = ownerPositions[owner] + leverArm;
+    virtualParticles.normal_[index] = math::rotateUnit(orientation, virtualParticles.localNormal_[index]);
+    const auto endVelocity = execution::calculateVirtualParticleVelocity(LSParticles.velocity_[owner], LSParticles.angularVelocity_[owner], leverArm);
+    if (completedDEMSteps > 0)
+    {
+        virtualParticles.velocity_[index] = (1.0 / math::Real(completedDEMSteps)) * virtualParticles.velocity_[index];
+        virtualParticles.acceleration_[index] = (endVelocity - virtualParticles.acousticStartVelocity_[index]) / intervalDuration;
+    }
+    else
+    {
+        virtualParticles.velocity_[index] = endVelocity;
+        virtualParticles.acceleration_[index] = math::Vec3::zero();
+    }
+}
+
+template <bool LocalArm>
+__global__ void collectSPHHydraulicLoadsKernel(ForceAndTorque* hydraulicLoads,
                                                const int* virtualParticleOwners,
-                                               const math::Vec3* virtualParticleLocalPositions,
+                                               const math::Vec3* virtualParticlePositions,
                                                const math::Vec3* virtualParticleForces,
                                                const math::Quaternion* ownerOrientations,
+                                               const math::Vec3* torqueOrigins,
                                                int virtualParticleCount)
 {
     const int virtualParticleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (virtualParticleIndex >= virtualParticleCount)
         return;
 
-    const int owner = virtualParticleOwners[virtualParticleIndex];
     const auto force = virtualParticleForces[virtualParticleIndex];
-    const auto arm = math::rotateUnit(ownerOrientations[owner], virtualParticleLocalPositions[virtualParticleIndex]);
+    if (force == math::Vec3::zero())
+        return;
+    const int owner = virtualParticleOwners[virtualParticleIndex];
+    const auto position = virtualParticlePositions[virtualParticleIndex];
+    math::Vec3 arm;
+    if constexpr (LocalArm)
+        arm = math::rotateUnit(ownerOrientations[owner], position);
+    else
+        arm = position - torqueOrigins[owner];
+
     auto& hydraulic = hydraulicLoads[owner];
     detail::atomicAddVec3(&hydraulic.force_, 0, force);
     detail::atomicAddVec3(&hydraulic.torque_, 0, math::cross(arm, force));
 }
 
-__global__ void composeSPHLoadsKernel(math::Vec3* LSForces,
-                                     math::Vec3* LSTorques,
-                                     Wrench* baseLoads,
-                                     const Wrench* hydraulicLoads,
-                                     int count,
-                                     bool captureBase)
+__global__ void composeSPHLoadsKernel(const math::Vec3* mechanicalForces,
+                                     const math::Vec3* mechanicalTorques,
+                                     const ForceAndTorque* hydraulic,
+                                     math::Vec3* appliedForces,
+                                     math::Vec3* appliedTorques,
+                                     int count)
 {
     const int owner = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (owner >= count)
         return;
 
-    auto& base = baseLoads[owner];
-    const auto& hydraulic = hydraulicLoads[owner];
-    if (captureBase)
-        base = {LSForces[owner], LSTorques[owner]};
-    LSForces[owner] = base.force_ + hydraulic.force_;
-    LSTorques[owner] = base.torque_ + hydraulic.torque_;
+    appliedForces[owner] = mechanicalForces[owner] + hydraulic[owner].force_;
+    appliedTorques[owner] = mechanicalTorques[owner] + hydraulic[owner].torque_;
 }
 
-__global__ void updateSPHFreeSurfaceKernel(SPHParticle::device_type particles,
-                                           ConstVirtualParticleDeviceView virtualParticles,
-                                           spatialGridContainer::const_device_type particleSpatialGrid,
-                                           spatialGridContainer::const_device_type virtualParticleSpatialGrid,
-                                           const FluidInteractionParameters parameters,
-                                           math::Real neighborSearchRadius)
+__global__ void prepareSPHDensityAndFreeSurfaceKernel(SPHParticle::device_type particles,
+                                                      const math::Vec3* wallPositions,
+                                                      const math::Real* wallVolumes,
+                                                      spatialGridContainer::const_device_type particleSpatialGrid,
+                                                      spatialGridContainer::const_device_type virtualParticleSpatialGrid,
+                                                      FluidInteractionParameters parameters,
+                                                      math::Real neighborSearchRadius,
+                                                      math::Real* newDensities)
 {
     const int particleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (particleIndex >= particles.size_)
-    {
         return;
-    }
-    const math::Vec3 position = particles.position_[particleIndex];
-    math::Real positionDivergence = 0.0;
 
-    uniformSpatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
-    int neighborIndex = -1;
-    while (particleSearch.next(neighborIndex))
-    {
-        if (neighborIndex == particleIndex)
-        {
-            continue;
-        }
-        const math::Real neighborVolume = parameters.particleMass_ / execution::nonZeroDensity(particles.density_[neighborIndex]);
-        positionDivergence += execution::freeSurfacePositionDivergenceContribution(parameters.periodicDomain_.minimumImage(position - particles.position_[neighborIndex]), neighborVolume, parameters.smoothingLength_);
-    }
-
-    uniformSpatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
-    while (wallSearch.next(neighborIndex))
-    {
-        positionDivergence += execution::freeSurfacePositionDivergenceContribution(parameters.periodicDomain_.minimumImage(position - virtualParticles.position_[neighborIndex]),
-                                                                                   virtualParticles.volume_[neighborIndex],
-                                                                                   parameters.smoothingLength_);
-    }
-    particles.freeSurface_[particleIndex] = execution::isFreeSurface(positionDivergence) ? 1 : 0;
-}
-
-__global__ void reinitializeSPHDensityKernel(SPHParticle::device_type particles,
-                                             ConstVirtualParticleDeviceView virtualParticles,
-                                             spatialGridContainer::const_device_type particleSpatialGrid,
-                                             spatialGridContainer::const_device_type virtualParticleSpatialGrid,
-                                             const FluidInteractionParameters parameters,
-                                             math::Real neighborSearchRadius)
-{
-    const int particleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (particleIndex >= particles.size_)
-    {
-        return;
-    }
-    if (particles.constrained_[particleIndex] != 0)
-    {
-        return;
-    }
-    const math::Vec3 position = particles.position_[particleIndex];
-    const math::Real supportRadius = 2.0 * parameters.smoothingLength_;
+    const auto& periodicDomain = parameters.periodicDomain_;
+    const auto position = particles.position_[particleIndex];
+    const bool reinitializeDensity = particles.constrained_[particleIndex] == 0;
+    const math::Real smoothingLength = parameters.smoothingLength_;
+    const math::Real supportRadius = 2.0 * smoothingLength;
     const math::Real referenceVolume = parameters.particleMass_ / parameters.referenceDensity_;
-    math::Real kernelSum = execution::wendlandKernel3D(0.0, parameters.smoothingLength_);
-    uniformSpatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
+    math::Real positionDivergence = 0.0;
+    math::Real kernelSum = execution::wendlandKernel3D(0.0, smoothingLength);
+
+    uniformSpatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     int neighborIndex = -1;
     while (particleSearch.next(neighborIndex))
     {
         if (neighborIndex == particleIndex)
-        {
             continue;
-        }
-        const math::Real neighborDistance = math::norm(parameters.periodicDomain_.minimumImage(position - particles.position_[neighborIndex]));
-        if (neighborDistance >= supportRadius)
+        const auto separation = periodicDomain.minimumImage(position - particles.position_[neighborIndex]);
+        const math::Real neighborVolume = parameters.particleMass_ / execution::nonZeroDensity(particles.density_[neighborIndex]);
+        positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, neighborVolume, smoothingLength);
+        if (reinitializeDensity)
         {
-            continue;
+            const math::Real distance = math::norm(separation);
+            if (!(distance >= supportRadius))
+                kernelSum += execution::wendlandKernel3D(distance, smoothingLength);
         }
-        kernelSum += execution::wendlandKernel3D(neighborDistance, parameters.smoothingLength_);
     }
 
-    uniformSpatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
+    uniformSpatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     while (wallSearch.next(neighborIndex))
     {
-        kernelSum += virtualParticles.volume_[neighborIndex] / referenceVolume *
-                     execution::wendlandKernel3D(math::norm(parameters.periodicDomain_.minimumImage(position - virtualParticles.position_[neighborIndex])), parameters.smoothingLength_);
+        const auto separation = periodicDomain.minimumImage(position - wallPositions[neighborIndex]);
+        const math::Real volume = wallVolumes[neighborIndex];
+        positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, volume, smoothingLength);
+        if (reinitializeDensity)
+            kernelSum += volume / referenceVolume * execution::wendlandKernel3D(math::norm(separation), smoothingLength);
     }
 
-    const math::Real density = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
+    particles.freeSurface_[particleIndex] = execution::isFreeSurface(positionDivergence) ? 1 : 0;
+    if (reinitializeDensity)
+        newDensities[particleIndex] = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
+}
+
+__global__ void commitSPHReinitializedDensityKernel(SPHParticle::device_type particles,
+                                                    const math::Real* newDensities,
+                                                    math::Real referenceDensity,
+                                                    math::Real soundSpeed)
+{
+    const int particleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (particleIndex >= particles.size_ || particles.constrained_[particleIndex] != 0)
+        return;
+
+    const math::Real density = newDensities[particleIndex];
     particles.density_[particleIndex] = density;
-    particles.pressure_[particleIndex] = execution::computePressureFromDensity(density, parameters.referenceDensity_, parameters.soundSpeed_);
+    particles.pressure_[particleIndex] = execution::computePressureFromDensity(density, referenceDensity, soundSpeed);
 }
 
 __global__ void computeSPHDensityRateKernel(SPHParticle::device_type particles,
@@ -440,13 +370,15 @@ __global__ void computeSPHDensityRateKernel(SPHParticle::device_type particles,
 {
     const int particleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (particleIndex >= particles.size_)
-    {
         return;
-    }
+
+    // Retain a failure across both split stages until the common state diagnostic observes it.
+    auto& rate = particles.densityRate_[particleIndex];
+    if (!math::isFinite(rate))
+        return;
     if (particles.constrained_[particleIndex] != 0)
     {
-        if (math::isFinite(particles.densityRate_[particleIndex]))
-            particles.densityRate_[particleIndex] = 0.0;
+        rate = 0.0;
         return;
     }
 
@@ -495,22 +427,15 @@ __global__ void computeSPHDensityRateKernel(SPHParticle::device_type particles,
                                                            parameters.soundSpeed_,
                                                            parameters.gravity_);
     }
-    // Retain a failure across both split stages until the common state diagnostic observes it.
-    if (math::isFinite(particles.densityRate_[particleIndex]))
-        particles.densityRate_[particleIndex] = densityRate;
+    rate = densityRate;
 }
 
 __global__ void integrateSPHDensityKernel(SPHParticle::device_type particles, math::Real referenceDensity, math::Real soundSpeed, math::Real timeStep)
 {
     const int particleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (particleIndex >= particles.size_)
-    {
+    if (particleIndex >= particles.size_ || particles.constrained_[particleIndex] != 0)
         return;
-    }
-    if (particles.constrained_[particleIndex] != 0)
-    {
-        return;
-    }
+
     execution::integrateDensityAndPressure(particles.density_[particleIndex], particles.pressure_[particleIndex], particles.densityRate_[particleIndex], referenceDensity, soundSpeed, timeStep);
 }
 
@@ -570,7 +495,9 @@ __global__ void updateSPHForcesKernel(SPHParticle::device_type particles,
             wallAcceleration = execution::calculateWallViscousAcceleration(
                 position, velocity, density, wallPosition, wallVelocity, wallVolume, parameters.dynamicViscosity_, smoothingLength);
         acceleration += wallAcceleration;
-        detail::atomicAddVec3(boundaryReaction, neighborIndex, execution::calculateWallForce(mass, wallAcceleration));
+        const auto reaction = execution::calculateWallForce(mass, wallAcceleration);
+        if (reaction != math::Vec3::zero())
+            detail::atomicAddVec3(boundaryReaction, neighborIndex, reaction);
     }
 
     if constexpr (PressureStage)
@@ -601,140 +528,132 @@ int blockCount(int count) noexcept { return 1 + (count - 1) / blockSize; }
 
 } // namespace
 
-void launchClearVirtualParticleKinematics(virtualParticleContainer& virtualParticles, cudaStream_t stream)
-{
-    const std::size_t byteCount = virtualParticles.deviceSize() * sizeof(math::Vec3);
-    if (byteCount == 0)
-    {
-        return;
-    }
-    host_device_detail::checkCuda(cudaMemsetAsync(virtualParticles.device<pointMass::velocityField>(), 0, byteCount, stream), "cudaMemsetAsync virtual-particle velocity");
-    host_device_detail::checkCuda(cudaMemsetAsync(virtualParticles.device<virtualParticle::accelerationField>(), 0, byteCount, stream), "cudaMemsetAsync virtual-particle acceleration");
-}
-
-void launchAccumulateVirtualParticleKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const math::Vec3& gravity, math::Real timeStep, cudaStream_t stream, const unsigned char* prescribedOwners)
-{
-    const int count = static_cast<int>(virtualParticles.deviceSize());
-    if (count <= 0)
-    {
-        return;
-    }
-    accumulateVirtualParticleKinematicsKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(virtualParticles),
-                                                                                           makeLSParticleDeviceView(LSParticles),
-                                                                                           gravity,
-                                                                                           timeStep,
-                                                                                           prescribedOwners);
-    host_device_detail::checkCuda(cudaGetLastError(), "accumulateVirtualParticleKinematicsKernel launch");
-}
-
-void launchResetVirtualParticleKinematicsReference(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, cudaStream_t stream)
+void launchAccumulateVirtualParticleVelocity(virtualParticleContainer& virtualParticles,
+                                             const LSParticleContainer& LSParticles,
+                                             bool firstStep,
+                                             cudaStream_t stream)
 {
     const int count = static_cast<int>(virtualParticles.deviceSize());
     if (count <= 0)
         return;
-    resetVirtualParticleKinematicsReferenceKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(virtualParticles), makeLSParticleDeviceView(LSParticles));
-    host_device_detail::checkCuda(cudaGetLastError(), "resetVirtualParticleKinematicsReferenceKernel launch");
+
+    accumulateVirtualParticleVelocityKernel<<<blockCount(count), blockSize, 0, stream>>>(
+        deviceFields(virtualParticles), makeLSParticleKinematicsView(LSParticles), firstStep);
+    host_device_detail::checkCuda(cudaGetLastError(), "accumulateVirtualParticleVelocityKernel launch");
 }
 
-void launchPrepareVirtualParticleKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const math::Vec3& gravity, int completedDEMSteps, cudaStream_t stream, const unsigned char* prescribedOwners)
+void launchPrepareVirtualParticleKinematics(virtualParticleContainer& virtualParticles,
+                                            const LSParticleContainer& LSParticles,
+                                            int completedDEMSteps,
+                                            math::Real intervalDuration,
+                                            cudaStream_t stream)
 {
     if (completedDEMSteps < 0)
-    {
         throw std::invalid_argument("The completed DEM step count for virtual-particle kinematics must be nonnegative.");
-    }
     const int count = static_cast<int>(virtualParticles.deviceSize());
     if (count <= 0)
-    {
         return;
-    }
-    prepareVirtualParticleKinematicsKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(virtualParticles),
-                                                                                        makeLSParticleDeviceView(LSParticles),
-                                                                                        gravity,
-                                                                                        completedDEMSteps,
-                                                                                        prescribedOwners);
+    if (completedDEMSteps > 0 && (!math::isFinite(intervalDuration) || intervalDuration <= 0.0))
+        throw std::invalid_argument("Completed boundary motion requires a positive finite duration.");
+
+    prepareVirtualParticleKinematicsKernel<<<blockCount(count), blockSize, 0, stream>>>(
+        deviceFields(virtualParticles), makeLSParticleKinematicsView(LSParticles), LSParticles.device<rigidBody::positionField>(),
+        completedDEMSteps, intervalDuration);
     host_device_detail::checkCuda(cudaGetLastError(), "prepareVirtualParticleKinematicsKernel launch");
 }
 
+namespace
+{
+
+template <bool LocalArm>
 void launchCollectSPHHydraulicLoads(const virtualParticleContainer& virtualParticles,
-                                   const LSParticleContainer& LSParticles,
-                                   LSBoundaryLoadContainer& loads,
+                                   const math::Vec3* positions,
+                                   const math::Quaternion* ownerOrientations,
+                                   const math::Vec3* torqueOrigins,
+                                   std::size_t ownerCount,
+                                   FluidForceAndTorqueContainer& loads,
                                    cudaStream_t stream)
 {
-    loads.resizeDevice(LSParticles.deviceSize());
-    if (loads.deviceSize() == 0)
+    loads.resizeDevice(ownerCount);
+    if (ownerCount == 0)
         return;
 
-    auto* hydraulicLoads = loads.device<LSBoundaryLoads::hydraulicField>();
-    const auto byteCount = loads.deviceSize() * sizeof(Wrench);
+    auto* hydraulicLoads = loads.device<PackedForceAndTorque::valueField>();
+    const auto byteCount = ownerCount * sizeof(ForceAndTorque);
     host_device_detail::checkCuda(cudaMemsetAsync(hydraulicLoads, 0, byteCount, stream), "cudaMemsetAsync SPH hydraulic loads");
 
     const int count = static_cast<int>(virtualParticles.deviceSize());
     if (count <= 0)
         return;
 
-    collectSPHHydraulicLoadsKernel<<<blockCount(count), blockSize, 0, stream>>>(
+    collectSPHHydraulicLoadsKernel<LocalArm><<<blockCount(count), blockSize, 0, stream>>>(
         hydraulicLoads, virtualParticles.device<virtualParticle::ownerLSParticleIndexField>(),
-        virtualParticles.device<virtualParticle::localPositionField>(), virtualParticles.device<pointMass::forceField>(),
-        LSParticles.device<rigidBody::orientationField>(), count);
+        positions, virtualParticles.device<pointMass::forceField>(), ownerOrientations, torqueOrigins, count);
     host_device_detail::checkCuda(cudaGetLastError(), "collectSPHHydraulicLoadsKernel launch");
 }
 
-void launchComposeSPHLoads(LSParticleContainer& LSParticles, LSBoundaryLoadContainer& loads, cudaStream_t stream, bool captureBase)
+} // namespace
+
+void launchCollectSPHHydraulicLoads(const virtualParticleContainer& virtualParticles,
+                                   const LSParticleContainer& LSParticles,
+                                   FluidForceAndTorqueContainer& loads,
+                                   cudaStream_t stream)
 {
-    if (loads.deviceSize() != LSParticles.deviceSize())
-        throw std::logic_error("SPH owner loads must match the LS particle count.");
-    const int count = static_cast<int>(loads.deviceSize());
+    launchCollectSPHHydraulicLoads<true>(virtualParticles, virtualParticles.device<virtualParticle::localPositionField>(),
+                                         LSParticles.device<rigidBody::orientationField>(), nullptr, LSParticles.deviceSize(), loads, stream);
+}
+
+void launchCollectSPHHydraulicLoads(const virtualParticleContainer& virtualParticles,
+                                   const math::Vec3* deviceTorqueOrigins,
+                                   std::size_t ownerCount,
+                                   FluidForceAndTorqueContainer& loads,
+                                   cudaStream_t stream)
+{
+    if (ownerCount > 0 && virtualParticles.deviceSize() > 0 && !deviceTorqueOrigins)
+        throw std::invalid_argument("Hybrid SPH load collection requires a device torque origin for each LS body.");
+    launchCollectSPHHydraulicLoads<false>(virtualParticles, virtualParticles.device<pointMass::positionField>(),
+                                          nullptr, deviceTorqueOrigins, ownerCount, loads, stream);
+}
+
+void launchComposeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
+                           AppliedLoadContainer& appliedLoads, cudaStream_t stream)
+{
+    if (hydraulicLoads.deviceSize() != particles.deviceSize())
+        throw std::logic_error("The fluid force and torque buffer must match the LS particle count.");
+    appliedLoads.resizeDevice(particles.deviceSize());
+    const int count = static_cast<int>(particles.deviceSize());
     if (count <= 0)
         return;
 
     composeSPHLoadsKernel<<<blockCount(count), blockSize, 0, stream>>>(
-        LSParticles.device<rigidBody::forceField>(), LSParticles.device<rigidBody::torqueField>(),
-        loads.device<LSBoundaryLoads::baseField>(), loads.device<LSBoundaryLoads::hydraulicField>(), count, captureBase);
+        particles.device<rigidBody::forceField>(), particles.device<rigidBody::torqueField>(),
+        hydraulicLoads.device<PackedForceAndTorque::valueField>(), appliedLoads.device<ForceAndTorque::forceField>(),
+        appliedLoads.device<ForceAndTorque::torqueField>(), count);
     host_device_detail::checkCuda(cudaGetLastError(), "composeSPHLoadsKernel launch");
 }
 
-void launchUpdateSPHFreeSurface(SPHParticleContainer& particles,
-                                const virtualParticleContainer& virtualParticles,
-                                const spatialGridContainer::const_device_type& particleSpatialGrid,
-                                const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
-                                const FluidInteractionParameters& parameters,
-                                math::Real neighborSearchRadius,
-                                cudaStream_t stream)
+void launchPrepareSPHDensityAndFreeSurface(SPHParticleContainer& particles,
+                                           const virtualParticleContainer& virtualParticles,
+                                           FluidNeighborhood& neighbors,
+                                           const FluidInteractionParameters& parameters,
+                                           math::Real neighborSearchRadius,
+                                           cudaStream_t stream)
 {
     const int count = static_cast<int>(particles.deviceSize());
     if (count <= 0)
-    {
         return;
-    }
-    updateSPHFreeSurfaceKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(particles),
-                                                                            makeVirtualParticleDeviceView(virtualParticles),
-                                                                            particleSpatialGrid,
-                                                                            virtualParticleSpatialGrid,
-                                                                            parameters,
-                                                                            neighborSearchRadius);
-    host_device_detail::checkCuda(cudaGetLastError(), "updateSPHFreeSurfaceKernel launch");
-}
 
-void launchReinitializeSPHDensity(SPHParticleContainer& particles,
-                                  const virtualParticleContainer& virtualParticles,
-                                  const spatialGridContainer::const_device_type& particleSpatialGrid,
-                                  const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
-                                  const FluidInteractionParameters& parameters,
-                                  math::Real neighborSearchRadius,
-                                  cudaStream_t stream)
-{
-    const int count = static_cast<int>(particles.deviceSize());
-    if (count <= 0)
-    {
-        return;
-    }
-    reinitializeSPHDensityKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(particles),
-                                                                              makeVirtualParticleDeviceView(virtualParticles),
-                                                                              particleSpatialGrid,
-                                                                              virtualParticleSpatialGrid,
-                                                                              parameters,
-                                                                              neighborSearchRadius);
-    host_device_detail::checkCuda(cudaGetLastError(), "reinitializeSPHDensityKernel launch");
+    auto* const newDensities = neighbors.deviceAdvectionDensities(particles.deviceCapacity());
+    const auto particleFields = deviceFields(particles);
+    prepareSPHDensityAndFreeSurfaceKernel<<<blockCount(count), blockSize, 0, stream>>>(
+        particleFields, virtualParticles.device<pointMass::positionField>(), virtualParticles.device<virtualParticle::volumeField>(),
+        neighbors.fluidGrid().device(), neighbors.wallGrid().device(), parameters, neighborSearchRadius, newDensities);
+    host_device_detail::checkCuda(cudaGetLastError(), "prepareSPHDensityAndFreeSurfaceKernel launch");
+
+    // Every surface classification must finish reading old densities before the commit.
+    commitSPHReinitializedDensityKernel<<<blockCount(count), blockSize, 0, stream>>>(
+        particleFields, newDensities, parameters.referenceDensity_, parameters.soundSpeed_);
+    host_device_detail::checkCuda(cudaGetLastError(), "commitSPHReinitializedDensityKernel launch");
 }
 
 void launchUpdateSPHDensity(SPHParticleContainer& particles,
@@ -751,14 +670,17 @@ void launchUpdateSPHDensity(SPHParticleContainer& particles,
     {
         return;
     }
-    computeSPHDensityRateKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(particles),
-                                                                             makeVirtualParticleDeviceView(virtualParticles),
-                                                                             particleSpatialGrid,
-                                                                             virtualParticleSpatialGrid,
-                                                                             parameters,
-                                                                             neighborSearchRadius);
+    const auto particleFields = deviceFields(particles);
+    const ConstVirtualParticleDeviceView wallFields{
+        virtualParticles.device<virtualParticle::volumeField>(),
+        virtualParticles.device<pointMass::positionField>(),
+        virtualParticles.device<virtualParticle::normalField>(),
+        virtualParticles.device<pointMass::velocityField>(),
+        virtualParticles.device<virtualParticle::accelerationField>()};
+    computeSPHDensityRateKernel<<<blockCount(count), blockSize, 0, stream>>>(
+        particleFields, wallFields, particleSpatialGrid, virtualParticleSpatialGrid, parameters, neighborSearchRadius);
     host_device_detail::checkCuda(cudaGetLastError(), "computeSPHDensityRateKernel launch");
-    integrateSPHDensityKernel<<<blockCount(count), blockSize, 0, stream>>>(deviceFields(particles), parameters.referenceDensity_, parameters.soundSpeed_, timeStep);
+    integrateSPHDensityKernel<<<blockCount(count), blockSize, 0, stream>>>(particleFields, parameters.referenceDensity_, parameters.soundSpeed_, timeStep);
     host_device_detail::checkCuda(cudaGetLastError(), "integrateSPHDensityKernel launch");
 }
 
@@ -884,7 +806,6 @@ FluidStateStatistics calculateFluidStateStatistics(const SPHParticleContainer& p
     const FluidStateStatistics result = thrust::transform_reduce(thrust::cuda::par(temporary.allocator()).on(stream), begin, begin + count, read, initial, combineFluidStateStatistics{});
     temporary.check();
     host_device_detail::checkCuda(cudaGetLastError(), "SPH state-statistics reduction");
-    host_device_detail::synchronize(stream);
     return result;
 }
 
@@ -902,7 +823,6 @@ BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticle
         thrust::transform_reduce(thrust::cuda::par(temporary.allocator()).on(stream), begin, begin + count, read, BoundaryMotionStatistics{}, combineBoundaryMotionStatistics{});
     temporary.check();
     host_device_detail::checkCuda(cudaGetLastError(), "SPH kinematics-statistics reduction");
-    host_device_detail::synchronize(stream);
     return result;
 }
 

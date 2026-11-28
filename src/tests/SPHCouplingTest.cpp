@@ -53,8 +53,10 @@ void testGroupedBoundaryLoads()
     virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
     virtualParticles.host().emplace_back(Vec3::unitY(), Vec3::unitY(), 1.0, 0);
     virtualParticles.host().emplace_back(Vec3::unitZ(), Vec3::unitZ(), 1.0, 2);
-    virtualParticleCoupling coupling;
-    coupling.initialize(virtualParticles, owners, Vec3::zero());
+    VirtualParticleMotion coupling;
+    coupling.initialize(virtualParticles, owners);
+    FluidForceAndTorqueContainer loads;
+    AppliedLoadContainer applied;
     virtualParticles.host()[0].setForce({0.0, 1.0, 0.0});
     virtualParticles.host()[1].setForce({-2.0, 0.0, 0.0});
     virtualParticles.host()[2].setForce({4.0, 0.0, 0.0});
@@ -63,24 +65,27 @@ void testGroupedBoundaryLoads()
     owners.host()[0].setForce(baseForce);
     owners.host()[1].setForce(baseForce);
     owners.host()[1].setTorque(baseTorque);
-    coupling.collectForceAndTorque(virtualParticles, owners);
-    coupling.composeLoads(owners, true);
-    coupling.composeLoads(owners);
-    requireNear(owners.host()[0].force(), {-1.0, 1.0, 0.0}, "Grouped loads must retain base force and add each sample once");
-    requireNear(owners.host()[0].torque(), {0.0, 0.0, 3.0}, "Grouped samples must sum each owner's torques");
-    requireNear(owners.host()[1].force(), baseForce, "An empty owner must retain its base force");
-    requireNear(owners.host()[1].torque(), baseTorque, "An empty owner must retain its base torque");
-    requireNear(owners.host()[2].force(), {4.0, 0.0, 0.0}, "Owner ranges must skip empty ranges");
-    requireNear(owners.host()[2].torque(), {0.0, 4.0, 0.0}, "Torque must use the associated owner's position");
+    coupling.collectForceAndTorque(virtualParticles, owners, loads);
+    composeSPHLoads(owners, loads, applied);
+    composeSPHLoads(owners, loads, applied);
+    const auto& appliedLoads = applied.host();
+    requireNear(appliedLoads[0].force_, {-1.0, 1.0, 0.0}, "Grouped loads must retain base force and add each sample once");
+    requireNear(appliedLoads[0].torque_, {0.0, 0.0, 3.0}, "Grouped samples must sum each owner's torques");
+    requireNear(appliedLoads[1].force_, baseForce, "An empty owner must retain its base force");
+    requireNear(appliedLoads[1].torque_, baseTorque, "An empty owner must retain its base torque");
+    requireNear(appliedLoads[2].force_, {4.0, 0.0, 0.0}, "Owner ranges must skip empty ranges");
+    requireNear(appliedLoads[2].torque_, {0.0, 4.0, 0.0}, "Torque must use the associated owner's position");
+    requireNear(owners.host()[0].force(), baseForce, "Composing loads must preserve raw mechanical force", 0.0);
+    requireNear(owners.host()[0].torque(), Vec3::zero(), "Composing loads must preserve raw mechanical torque", 0.0);
 
     virtualParticles.host()[0].setForce({1.0e20, 0.0, 0.0});
     virtualParticles.host()[1].setForce(Vec3::zero());
-    coupling.collectForceAndTorque(virtualParticles, owners);
-    coupling.composeLoads(owners);
+    coupling.collectForceAndTorque(virtualParticles, owners, loads);
+    composeSPHLoads(owners, loads, applied);
     virtualParticles.host()[0].setForce(Vec3::zero());
-    coupling.collectForceAndTorque(virtualParticles, owners);
-    coupling.composeLoads(owners);
-    requireNear(owners.host()[0].force(), baseForce, "Replacing a dominant fluid force must restore the original base force exactly");
+    coupling.collectForceAndTorque(virtualParticles, owners, loads);
+    composeSPHLoads(owners, loads, applied);
+    requireNear(appliedLoads[0].force_, baseForce, "Replacing a dominant hydraulic force must restore the original base force", 0.0);
 }
 
 void testHeldWorldTorqueAndKDKBudget()
@@ -89,29 +94,29 @@ void testHeldWorldTorqueAndKDKBudget()
     owners.host().push_back(syntheticOwner());
     virtualParticleContainer virtualParticles;
     virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
-    virtualParticleCoupling coupling;
-    coupling.initialize(virtualParticles, owners, Vec3::zero());
+    VirtualParticleMotion coupling;
+    coupling.initialize(virtualParticles, owners);
+    FluidForceAndTorqueContainer loads;
+    AppliedLoadContainer applied;
     virtualParticles.host()[0].setForce({0.0, 1.0, 0.0});
-    coupling.collectForceAndTorque(virtualParticles, owners);
-    const auto oldLoads = coupling.ownerLoads().host();
+    coupling.collectForceAndTorque(virtualParticles, owners, loads);
+    const auto oldLoads = loads.host();
 
     LSParticle& owner = owners.host()[0];
     const Real halfAngle = math::pi / 8.0;
     owner.setOrientation({std::cos(halfAngle), 0.0, 0.0, std::sin(halfAngle)});
-    coupling.composeLoads(owners);
-    requireNear(owner.torque(), {0.0, 0.0, 1.0}, "A rotated owner must retain the last world torque until fluid refresh");
+    composeSPHLoads(owners, loads, applied);
+    const ForceAndTorque initial = applied.host().front();
+    requireNear(initial.torque_, {0.0, 0.0, 1.0}, "A rotated owner must retain the last world torque until fluid refresh");
 
     constexpr int stepCount = 5;
     constexpr Real step = 0.01;
     constexpr Real interval = stepCount * step;
     const Vec3 externalForce{0.3, 0.0, 0.0};
-    const Vec3 oldForce = owner.force();
-    const Vec3 oldTorque = owner.torque();
-    // Refresh the acoustic reaction before the FIRST solid half kick. Every
-    // KDK substep must use this same world wrench on both sides of its drift.
+    // Refresh the acoustic reaction before the first solid half kick.
     virtualParticles.host()[0].setPosition(owner.position() + math::rotateUnit(owner.orientation(), virtualParticles.host()[0].localPosition()));
     virtualParticles.host()[0].setForce({0.0, 4.0, 0.0});
-    coupling.collectForceAndTorque(virtualParticles, owners);
+    coupling.collectForceAndTorque(virtualParticles, owners, loads);
     const Vec3 newTorque = math::cross(virtualParticles.host()[0].position() - owner.position(), virtualParticles.host()[0].force());
     SPHParticleContainer fluid;
     fluid.host().emplace_back(Vec3::zero());
@@ -120,17 +125,23 @@ void testHeldWorldTorqueAndKDKBudget()
     fluid.host()[0].updatePosition(0.5 * interval);
     fluid.host()[0].updateVelocity(Vec3::zero(), interval);
     fluid.host()[0].updatePosition(0.5 * interval);
-    coupling.composeLoads(owners);
-    owner.addForce(externalForce);
+    const auto assemble = [&]
+    {
+        composeSPHLoads(owners, loads, applied);
+        applied.host().front().force_ += externalForce;
+    };
+    const auto kick = [&]
+    {
+        const auto& load = applied.host().front();
+        owner.updateVelocityAndAngularVelocity(load.force_, load.torque_, Vec3::zero(), 0.5 * step);
+    };
+    assemble();
     for (int index = 0; index < stepCount; ++index)
     {
-        owner.updateVelocityAndAngularVelocity(Vec3::zero(), 0.5 * step);
+        kick();
         owner.updatePositionAndOrientation(step);
-        owner.setForce(Vec3::zero());
-        owner.setTorque(Vec3::zero());
-        coupling.composeLoads(owners, true);
-        owner.addForce(externalForce);
-        owner.updateVelocityAndAngularVelocity(Vec3::zero(), 0.5 * step);
+        assemble();
+        kick();
     }
     requireNear(owner.velocity() / owner.inverseMass(),
                 interval * (virtualParticles.host()[0].force() + externalForce),
@@ -138,12 +149,12 @@ void testHeldWorldTorqueAndKDKBudget()
     requireNear(fluid.host()[0].mass() * fluid.host()[0].velocity() + owner.velocity() / owner.inverseMass(),
                 interval * externalForce, "Fluid DKD and solid KDK kicks must exchange equal and opposite momentum");
     requireNear(3.0 * owner.angularVelocity(), interval * newTorque, "Every solid half kick must use the same held world torque");
-    require(math::norm(newTorque - oldTorque) > 0.1, "Held-wrench test must change the prior reaction");
+    require(math::norm(newTorque - initial.torque_) > 0.1, "The fixture must change the fluid torque");
 
-    coupling.ownerLoads().host() = oldLoads;
-    coupling.composeLoads(owners);
-    requireNear(owner.force(), oldForce, "Restoring coupling state must restore the held force");
-    requireNear(owner.torque(), oldTorque, "Restoring coupling state must restore the held torque");
+    loads.host() = oldLoads;
+    composeSPHLoads(owners, loads, applied);
+    requireNear(applied.host().front().force_, initial.force_, "Restoring coupling state must restore the held force");
+    requireNear(applied.host().front().torque_, initial.torque_, "Restoring coupling state must restore the held torque");
 }
 
 class forcedBoundarySolver : public SPHDEM
@@ -152,11 +163,27 @@ public:
     explicit forcedBoundarySolver(executionMode mode = executionMode::CPU) : SPHDEM(mode) { setSPHBoundaryMotionExpected(true); }
     Vec3 externalForce_{Vec3::zero()};
 protected:
-    void addLSParticleExternalForceAndTorque(LSParticleContainer::host_container_type& owners) override
+    void applySolidLoadControls(const LSParticleContainer::host_container_type&, std::vector<ForceAndTorque>& loads) override
     {
-        for (LSParticle& owner : owners)
-            owner.addForce(externalForce_);
+        for (auto& load : loads)
+            load.force_ += externalForce_;
     }
+
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    void applySolidLoadControls(LSParticle::device_type owners, cudaStream_t stream) override
+    {
+        if (externalForce_ == Vec3::zero() || owners.size_ == 0)
+            return;
+        std::vector<Vec3> forces(owners.size_);
+        const auto bytes = forces.size() * sizeof(Vec3);
+        host_device_detail::checkCuda(cudaMemcpyAsync(forces.data(), owners.force_, bytes, cudaMemcpyDeviceToHost, stream), "external test force download");
+        host_device_detail::synchronize(stream);
+        for (auto& force : forces)
+            force += externalForce_;
+        host_device_detail::checkCuda(cudaMemcpyAsync(owners.force_, forces.data(), bytes, cudaMemcpyHostToDevice, stream), "external test force upload");
+        host_device_detail::synchronize(stream);
+    }
+#endif
 };
 
 void configureBoundary(SPHDEM& simulation,
@@ -331,9 +358,13 @@ void testIncrementalVirtualParticles(executionMode mode)
     require(std::abs(evolved.owners.front().orientation().z) > 1.0e-12, "Boundary regression must rotate the original LS owner before the event refresh");
     reference.prepareRuntimeMutation();
     appended.prepareRuntimeMutation();
-    appendFarBoundary(appended, {0.17, -0.17, -0.17});
+    const Vec3 addedPosition{0.17, -0.17, -0.17};
+    appendFarBoundary(appended, addedPosition);
     reference.setTimeStep(5.0e-6);
     appended.setTimeStep(5.0e-6);
+    const auto edited = currentState(appended);
+    require(edited.owners.size() == 2, "Observation before reinitialization must retain the newly added host owner");
+    requireNear(edited.owners.back().position(), addedPosition, "Observation must preserve the edited owner position", 0.0);
     reference.initialize();
     appended.initialize();
     const auto extended = currentVirtualParticles(appended);
@@ -453,76 +484,103 @@ void testBoundaryRetryAndOwnerRemoval(executionMode mode)
     requireWorldVirtualParticles(simulation);
 }
 
-void testCompleteEndpointAcceleration()
+void testCompleteEndpointAcceleration(executionMode mode)
 {
-    forcedBoundarySolver simulation;
+    forcedBoundarySolver simulation{mode};
     simulation.externalForce_ = {0.04, 0.0, 0.0};
-    configureBoundary(simulation, false);
-    const Vec3 expected = simulation.LSParticles().host()[0].inverseMass() * simulation.externalForce_;
-    simulation.step();
-    const Vec3 velocityBefore = simulation.LSParticles().host()[0].velocity();
-    simulation.observeCurrentState(
-        [&](const solver&)
+    const Vec3 gravity{0.0, 0.0, -9.81};
+    configureBoundary(simulation, false, false, false, 0.0, true, gravity);
+    const auto checkAcceleration = [&](const Vec3& expected)
+    {
+        simulation.observeCurrentState([&](const solver&)
         {
-            require(simulation.virtualParticles().hostSize() > 0, "Acceleration test requires virtual boundary samples");
-            for (const virtualParticle& wallParticle : simulation.virtualParticles().host())
-                requireNear(wallParticle.acceleration(), expected, "Boundary acceleration must include the complete previous endpoint external force");
+            require(simulation.virtualParticles().hostSize() > 0, "Acceleration test requires virtual boundary particles");
+            for (const auto& wallParticle : simulation.virtualParticles().host())
+                requireNear(wallParticle.acceleration(), expected, "Boundary acceleration must follow the completed solid endpoint velocities");
         });
-    requireNear(simulation.LSParticles().host()[0].velocity(), velocityBefore, "Observation must not apply a rigid-body impulse");
+    };
+
+    checkAcceleration(Vec3::zero());
+    const auto start = currentState(simulation).owners[0];
+    const Vec3 expected = gravity + start.inverseMass() * simulation.externalForce_;
+    simulation.step(2);
+    simulation.step();
+    const Vec3 endVelocity = currentState(simulation).owners[0].velocity();
+    requireNear(endVelocity - start.velocity(), 2.0 * simulation.timeStep() * expected, "Two solid steps must apply gravity and the external force");
+    checkAcceleration(expected);
+    checkAcceleration(expected);
+    requireNear(currentState(simulation).owners[0].velocity(), endVelocity, "Observing the boundary must preserve the solid endpoint velocity");
+
+    simulation.prepareRuntimeMutation();
+    simulation.setGravity({0.0, 0.0, 3.0});
+    simulation.initialize();
+    checkAcceleration(Vec3::zero());
+    simulation.solve(2);
+    checkAcceleration(simulation.gravity() + start.inverseMass() * simulation.externalForce_);
 }
 
-void testExternalLoadsFollowHydraulicWrench(executionMode mode)
+void testFluidLoadsBeforeExternalLoads(executionMode mode)
 {
     class ExternalLoadOrderSolver : public SPHDEM
     {
     public:
         explicit ExternalLoadOrderSolver(executionMode mode) : SPHDEM(mode) {}
 
-        const Wrench external_{{0.02, -0.03, 0.01}, {0.01, 0.02, 0.03}};
-        std::vector<Wrench> inputLoads_;
+        const ForceAndTorque external_{{0.02, -0.03, 0.01}, {0.01, 0.02, 0.03}};
+        std::vector<ForceAndTorque> inputLoads_;
 
     protected:
-        void addLSParticleExternalForceAndTorque(LSParticleContainer::host_container_type& owners) override
+        void applySolidLoadControls(const LSParticleContainer::host_container_type& owners, std::vector<ForceAndTorque>& loads) override
         {
-            auto& owner = owners.front();
-            Wrench hydraulic;
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+            // Inspect individual GPU reactions only in this fixture. The
+            // Hybrid solver already receives the total fluid force and torque per LS owner.
+            if (mode() == executionMode::Hybrid)
+                mutableVirtualParticles().copyDeviceFieldToHost<pointMass::forceField>(gpuStream());
+#endif
+            const auto& owner = owners.front();
+            requireNear(owner.force(), Vec3::zero(), "The control hook must see raw mechanical force separately", 0.0);
+            requireNear(owner.torque(), Vec3::zero(), "The control hook must see raw mechanical torque separately", 0.0);
+            ForceAndTorque hydraulic;
             for (const auto& wallParticle : virtualParticles().host())
             {
                 hydraulic.force_ += wallParticle.force();
                 hydraulic.torque_ += math::cross(wallParticle.position() - owner.position(), wallParticle.force());
             }
-            const Wrench assembled = addExternal({owner.force(), owner.torque()}, hydraulic);
-            owner.setForce(assembled.force_);
-            owner.setTorque(assembled.torque_);
+            loads.front() = addExternal(loads.front(), hydraulic);
         }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-        void addLSParticleExternalForceAndTorque(LSParticle::device_type owners, cudaStream_t stream) override
+        void applySolidLoadControls(LSParticle::device_type owners, cudaStream_t stream) override
         {
             const auto& deviceVirtualParticles = virtualParticles();
             const auto count = deviceVirtualParticles.deviceSize();
             require(count > 0, "An external-load regression requires sampled GPU boundaries.");
             std::vector<Vec3> forces(count), positions(count);
             Vec3 ownerPosition;
-            Wrench input;
+            ForceAndTorque input, mechanical;
             const auto copy = [stream](Vec3* destination, const Vec3* source, std::size_t size, cudaMemcpyKind kind)
             {
                 host_device_detail::checkCuda(cudaMemcpyAsync(destination, source, size * sizeof(Vec3), kind, stream), "external-load regression copy");
             };
             copy(&input.force_, owners.force_, 1, cudaMemcpyDeviceToHost);
             copy(&input.torque_, owners.torque_, 1, cudaMemcpyDeviceToHost);
+            copy(&mechanical.force_, LSParticles().device<rigidBody::forceField>(), 1, cudaMemcpyDeviceToHost);
+            copy(&mechanical.torque_, LSParticles().device<rigidBody::torqueField>(), 1, cudaMemcpyDeviceToHost);
             copy(&ownerPosition, owners.position_, 1, cudaMemcpyDeviceToHost);
             copy(forces.data(), deviceVirtualParticles.device<pointMass::forceField>(), count, cudaMemcpyDeviceToHost);
             copy(positions.data(), deviceVirtualParticles.device<pointMass::positionField>(), count, cudaMemcpyDeviceToHost);
             host_device_detail::synchronize(stream);
+            requireNear(mechanical.force_, Vec3::zero(), "The GPU control hook must leave raw mechanical force untouched", 0.0);
+            requireNear(mechanical.torque_, Vec3::zero(), "The GPU control hook must leave raw mechanical torque untouched", 0.0);
 
-            Wrench hydraulic;
+            ForceAndTorque hydraulic;
             for (std::size_t index = 0; index < count; ++index)
             {
                 hydraulic.force_ += forces[index];
                 hydraulic.torque_ += math::cross(positions[index] - ownerPosition, forces[index]);
             }
-            const Wrench assembled = addExternal(input, hydraulic);
+            const ForceAndTorque assembled = addExternal(input, hydraulic);
             copy(owners.force_, &assembled.force_, 1, cudaMemcpyHostToDevice);
             copy(owners.torque_, &assembled.torque_, 1, cudaMemcpyHostToDevice);
             host_device_detail::synchronize(stream);
@@ -530,7 +588,7 @@ void testExternalLoadsFollowHydraulicWrench(executionMode mode)
 #endif
 
     private:
-        Wrench addExternal(const Wrench& input, const Wrench& hydraulic)
+        ForceAndTorque addExternal(const ForceAndTorque& input, const ForceAndTorque& hydraulic)
         {
             requireNear(input.force_, hydraulic.force_, "The external hook must receive the current fluid force before adding its own.");
             requireNear(input.torque_, hydraulic.torque_, "The external hook must receive the current fluid torque before adding its own.");
@@ -568,186 +626,152 @@ void testExternalLoadsFollowHydraulicWrench(executionMode mode)
     require(simulation.inputLoads_.size() == 4, "Observing the solver must not reapply external loads.");
 }
 
-void testPrescribedAccelerationHistory()
+void testVirtualParticleEndpointKinematics([[maybe_unused]] executionMode mode)
 {
     LSParticleContainer owners;
+    owners.host().push_back(syntheticOwner());
     owners.host().push_back(syntheticOwner());
     owners.host()[0].setInfiniteMass();
+    auto& rotating = owners.host()[1];
+    rotating.setVelocity({1.0, 0.0, 0.0});
+    rotating.setAngularVelocity({0.0, 0.0, 2.0});
     virtualParticleContainer virtualParticles;
-    virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
-    virtualParticleCoupling coupling;
-    coupling.initialize(virtualParticles, owners, Vec3::zero());
-    constexpr Real step = 0.01;
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), step);
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 1);
-    requireNear(virtualParticles.host()[0].acceleration(), Vec3::zero(), "Constant prescribed velocity must have zero sampled acceleration");
-    owners.host()[0].setVelocity({2.0 * step, 0.0, 0.0});
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), step);
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 2);
-    requireNear(virtualParticles.host()[0].acceleration(), {1.0, 0.0, 0.0}, "Prepared boundary acceleration must average the completed velocity differences");
-    const auto savedVirtualParticles = virtualParticles.host();
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 0);
-    virtualParticles.host() = savedVirtualParticles;
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), step);
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 3);
-    requireNear(virtualParticles.host()[0].acceleration(), {2.0 / 3.0, 0.0, 0.0}, "A temporary boundary view must preserve the finite-difference history");
+    for (int owner = 0; owner < 2; ++owner)
+        virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, owner);
 
-    coupling.clearKinematics();
-    owners.host()[0].setVelocity({5.0 * step, 0.0, 0.0});
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), 0.0);
-    coupling.clearKinematics();
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), step);
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 1);
-    requireNear(virtualParticles.host()[0].acceleration(), {3.0, 0.0, 0.0}, "Zero-duration sampling must preserve the last prescribed velocity");
-}
-
-void testFiniteMassPrescribedVirtualParticles()
-{
-    LSParticleContainer owners;
-    owners.host().push_back(syntheticOwner());
-    owners.host().push_back(syntheticOwner());
-    owners.host()[0].setVelocity({1.0, 0.0, 0.0});
-    owners.host()[0].setAngularVelocity({0.0, 0.0, 2.0});
-
-    virtualParticleContainer virtualParticles;
-    virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
-    virtualParticles.host().emplace_back(Vec3::unitY(), Vec3::unitY(), 1.0, 1);
-
-    virtualParticleCoupling coupling;
-    coupling.setPrescribedMotionMask({1, 0}, owners.hostSize());
-    coupling.reset();
-    const Vec3 gravity{0.0, 0.0, -9.81};
-    coupling.initialize(virtualParticles, owners, gravity);
-    requireNear(virtualParticles.host()[0].acceleration(), {-4.0, 0.0, 0.0}, "Prescribed startup must retain centripetal acceleration and omit dynamic acceleration");
-    requireNear(virtualParticles.host()[1].acceleration(), gravity, "An unconstrained owner must keep its gravity acceleration");
-
-    constexpr Real step = 0.01;
-    owners.host()[0].setVelocity({1.0 + 2.0 * step, 0.0, 0.0});
-    coupling.accumulateKinematics(virtualParticles, owners, gravity, step);
-    coupling.prepareKinematics(virtualParticles, owners, gravity, 1);
-    requireNear(virtualParticles.host()[0].acceleration(), {2.0, 0.0, 0.0}, "A finite prescribed owner must use the actual sample velocity difference");
-    requireNear(virtualParticles.host()[1].acceleration(), gravity, "Marking one owner must not affect the other");
-
-    coupling.setPrescribedMotionMask({}, owners.hostSize());
-    coupling.initialize(virtualParticles, owners, gravity);
-    requireNear(virtualParticles.host()[0].acceleration(), {-4.0, 0.0, -9.81}, "Removing a motion constraint must restore force-derived kinematics");
-    require(owners.host()[0].inverseMass() == 0.5 && owners.host()[1].inverseMass() == 0.5, "Boundary-motion flags must preserve the owners' physical masses");
-}
-
-void testFiniteMassPrescribedSolver(executionMode mode)
-{
-    class ControlledBoundary : public SPHDEM
+    VirtualParticleMotion coupling;
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    if (mode == executionMode::GPU)
     {
-    public:
-        ControlledBoundary(executionMode mode, bool prescribed) : SPHDEM(mode), prescribed_(prescribed)
-        {
-            setSPHBoundaryMotionExpected(true);
-        }
+        owners.setUseDevice(true);
+        virtualParticles.setUseDevice(true);
+        owners.copyHostToDeviceAsync();
+        virtualParticles.copyHostToDeviceAsync();
+    }
+    else
+#endif
+        coupling.initialize(virtualParticles, owners);
 
-    protected:
-        std::vector<unsigned char> prescribedLSMotionMask() const override
+    const auto prepare = [&](int completedSteps, Real duration)
+    {
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        if (mode == executionMode::GPU)
         {
-            return prescribed_ ? std::vector<unsigned char>{1} : std::vector<unsigned char>{};
+            cuda::launchPrepareVirtualParticleKinematics(virtualParticles, owners, completedSteps, duration);
+            virtualParticles.copyDeviceToHost();
+            return;
         }
-
-    private:
-        bool prescribed_;
+#endif
+        coupling.prepareKinematics(virtualParticles, owners, completedSteps, duration);
     };
-
-    const Vec3 gravity{0.0, 0.0, -9.81};
-    for (const bool prescribed : {true, false})
+    const auto accumulate = [&](bool firstStep)
     {
-        ControlledBoundary simulation{mode, prescribed};
-        configureBoundary(simulation, false, false, false, 0.0, true, gravity);
-        const auto verify = [&](const solver&)
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        if (mode == executionMode::GPU)
         {
-            const auto& virtualParticles = simulation.virtualParticles().host();
-            require(!virtualParticles.empty(), "A finite-mass boundary must have SPH samples");
-            for (const auto& wallParticle : virtualParticles)
-                requireNear(wallParticle.acceleration(), prescribed ? Vec3::zero() : gravity, "Finite-mass boundary acceleration must honor its prescribed-motion flag");
-        };
-        simulation.observeCurrentState(verify);
-        // The first left endpoint is stationary in both cases. The unconstrained
-        // body acquires gravity acceleration during the step.
-        simulation.step();
-        simulation.observeCurrentState(verify);
-    }
-}
-
-void testLazyBoundaryMotionAfterInitialization()
-{
-    LSParticleContainer owners;
-    owners.host().push_back(syntheticOwner());
-    owners.host()[0].setInfiniteMass();
-    virtualParticleContainer virtualParticles;
-    virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
-    virtualParticleCoupling coupling;
-    coupling.initialize(virtualParticles, owners, Vec3::zero());
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 0);
-    requireNear(virtualParticles.host()[0].velocity(), Vec3::zero(), "Static boundary preparation must work before any samples are accumulated");
+            cuda::launchAccumulateVirtualParticleVelocity(virtualParticles, owners, firstStep);
+            return;
+        }
+#endif
+        coupling.accumulateVelocity(virtualParticles, owners, firstStep);
+    };
+    const auto setEndpoint = [&](const math::Quaternion& orientation, const Vec3& velocity)
+    {
+        rotating.setOrientation(orientation);
+        rotating.setVelocity(velocity);
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        if (mode == executionMode::GPU)
+        {
+            owners.copyHostFieldToDeviceAsync<rigidBody::orientationField>();
+            owners.copyHostFieldToDeviceAsync<pointMass::velocityField>();
+        }
+#endif
+    };
+    prepare(0, 0.0);
+    requireNear(virtualParticles.host()[1].velocity(), {1.0, 2.0, 0.0}, "Startup must expose the instantaneous rotating point velocity");
+    requireNear(virtualParticles.host()[1].acceleration(), Vec3::zero(), "Startup must use zero boundary acceleration");
 
     constexpr Real step = 0.01;
-    owners.host()[0].setVelocity({2.0 * step, 0.0, 0.0});
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), step);
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 1);
-    requireNear(virtualParticles.host()[0].acceleration(), {2.0, 0.0, 0.0}, "The first moving sample must use the initialized stationary velocity");
+    const Real quarter = std::sqrt(0.5);
+    accumulate(true);
+    setEndpoint({quarter, 0.0, 0.0, quarter}, {1.02, 0.0, 0.0});
+    accumulate(false);
+    setEndpoint({0.0, 0.0, 0.0, 1.0}, {1.04, 0.0, 0.0});
+    prepare(2, 2.0 * step);
+    requireNear(virtualParticles.host()[0].velocity(), Vec3::zero(), "A stationary infinite-mass wall must have zero velocity");
+    requireNear(virtualParticles.host()[0].acceleration(), Vec3::zero(), "A stationary infinite-mass wall must have zero acceleration");
+    requireNear(virtualParticles.host()[1].velocity(), {0.01, 1.0, 0.0}, "The boundary velocity must average two completed solid left endpoints");
+    requireNear(virtualParticles.host()[1].acceleration(), {2.0, -200.0, 0.0}, "The boundary acceleration must use both rotated point-velocity endpoints");
+    requireNear(virtualParticles.host()[1].position(), -Vec3::unitX(), "Boundary points must follow the ending orientation");
 
-    virtualParticles.host().emplace_back(Vec3::unitY(), Vec3::unitY(), 1.0, 0);
-    coupling.initialize(virtualParticles, owners, Vec3::zero());
-    owners.host()[0].setVelocity({5.0 * step, 0.0, 0.0});
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), step);
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 1);
-    for (const auto& wallParticle : virtualParticles.host())
-    {
-        requireNear(wallParticle.velocity(), {5.0 * step, 0.0, 0.0}, "Reinitializing boundary samples must discard earlier velocity sums");
-        requireNear(wallParticle.acceleration(), {3.0, 0.0, 0.0}, "Reinitializing boundary samples must establish a fresh motion reference");
-    }
+    accumulate(true);
+    setEndpoint({quarter, 0.0, 0.0, -quarter}, {1.06, 0.0, 0.0});
+    prepare(1, step);
+    requireNear(virtualParticles.host()[1].velocity(), {1.04, -2.0, 0.0}, "The first sample must replace the preceding interval's velocity sum");
+    requireNear(virtualParticles.host()[1].acceleration(), {202.0, 200.0, 0.0}, "A new acoustic interval must use its own start point velocity");
 }
 
-void testPrescribedHistoryAcrossObservation(executionMode mode)
+void testPrescribedEndpointAcrossObservation(executionMode mode)
 {
     class AcceleratingWall : public SPHDEM
     {
     public:
-        explicit AcceleratingWall(executionMode mode) : SPHDEM(mode) { setSPHBoundaryMotionExpected(true); }
+        explicit AcceleratingWall(executionMode backend) : SPHDEM(backend) { setSPHBoundaryMotionExpected(true); }
 
     protected:
-        void beforeLSParticleDrift(cpu::mode) override { mutableLSParticles().host().front().setVelocity({time(), 0.0, 0.0}); }
+        void beforeLSParticleDrift(cpu::mode) override { setVelocity(time()); }
+        void advanceCPU(Real step) override
+        {
+            SPHDEM::advanceCPU(step);
+            setVelocity(time() + step);
+        }
+        void advanceHybrid(Real step) override
+        {
+            SPHDEM::advanceHybrid(step);
+            setVelocity(time() + step);
+        }
+
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        void beforeLSParticleDrift(gpu::mode, cudaStream_t stream) override { setDeviceVelocity(time(), stream); }
+        void advanceGPU(Real step) override
+        {
+            SPHDEM::advanceGPU(step);
+            setDeviceVelocity(time() + step, gpuStream());
+        }
+#endif
+
+    private:
+        void setVelocity(Real atTime) { mutableLSParticles().host().front().setVelocity({atTime, 0.0, 0.0}); }
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        void setDeviceVelocity(Real atTime, cudaStream_t stream)
+        {
+            const Vec3 velocity{atTime, 0.0, 0.0};
+            host_device_detail::checkCuda(cudaMemcpyAsync(mutableLSParticles().device<pointMass::velocityField>(), &velocity, sizeof(velocity),
+                                                         cudaMemcpyHostToDevice, stream), "prescribed test velocity upload");
+            host_device_detail::synchronize(stream);
+        }
+#endif
     } simulation{mode};
 
-    configureBoundary(simulation, false, false, true);
-    for (const Real expectedAcceleration : {2.0 / 3.0, 1.0})
+    configureBoundary(simulation, false, false, false, 0.0, true, {0.0, 0.0, -9.81});
+    const auto verify = [&](const solver&)
     {
-        for (int remaining = 3; remaining > 0; --remaining)
-            simulation.step(remaining);
-        simulation.observeCurrentState(
-            [&](const solver&)
-            {
-                const auto& virtualParticles = simulation.virtualParticles().host();
-                require(!virtualParticles.empty(), "The prescribed-wall history test requires boundary samples");
-                for (const auto& wallParticle : virtualParticles)
-                    requireNear(wallParticle.acceleration(), {expectedAcceleration, 0.0, 0.0}, "Reading an endpoint must preserve prescribed wall history");
-            });
+        const auto& owner = simulation.LSParticles().host().front();
+        require(owner.inverseMass() > 0.0, "Prescribed motion must preserve the owner's finite mass");
+        requireNear(owner.velocity(), {simulation.time(), 0.0, 0.0}, "A completed solid endpoint must carry the imposed velocity");
+        const auto& virtualParticles = simulation.virtualParticles().host();
+        require(!virtualParticles.empty(), "Prescribed endpoint acceleration requires virtual particles");
+        const Vec3 expected = simulation.stepCount() == 0 ? Vec3::zero() : Vec3::unitX();
+        for (const auto& wallParticle : virtualParticles)
+            requireNear(wallParticle.acceleration(), expected, "SPH acceleration must follow the imposed velocity difference across the completed interval");
+    };
+    simulation.observeCurrentState(verify);
+    for (int interval = 0; interval < 2; ++interval)
+    {
+        simulation.solve(3);
+        simulation.observeCurrentState(verify);
+        simulation.observeCurrentState(verify);
     }
-}
-
-void testPrescribedRotationDifference()
-{
-    LSParticleContainer owners;
-    owners.host().push_back(syntheticOwner());
-    owners.host()[0].setInfiniteMass();
-    owners.host()[0].setAngularVelocity({0.0, 0.0, 1.0});
-    virtualParticleContainer virtualParticles;
-    virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
-    virtualParticleCoupling coupling;
-    coupling.initialize(virtualParticles, owners, Vec3::zero());
-    constexpr Real step = 0.01;
-    const Vec3 oldVelocity{0.0, 1.0, 0.0};
-    owners.host()[0].setOrientation({std::cos(0.5 * step), 0.0, 0.0, std::sin(0.5 * step)});
-    const Vec3 currentVelocity = math::cross(owners.host()[0].angularVelocity(), math::rotateUnit(owners.host()[0].orientation(), Vec3::unitX()));
-    coupling.accumulateKinematics(virtualParticles, owners, Vec3::zero(), step);
-    coupling.prepareKinematics(virtualParticles, owners, Vec3::zero(), 1);
-    requireNear(virtualParticles.host()[0].acceleration(), (currentVelocity - oldVelocity) / step, "Prescribed rotation must not double count centripetal acceleration");
 }
 
 void testCoupledMomentumAndObservations(executionMode mode, Real dynamicViscosity = 0.0)
@@ -911,43 +935,6 @@ void testAcceleratedCurrentTimeState(executionMode mode)
 }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-void testDevicePrescribedAcceleration()
-{
-    LSParticleContainer owners;
-    owners.setUseDevice(true);
-    owners.host().push_back(syntheticOwner());
-    owners.host()[0].setInfiniteMass();
-    owners.host()[0].setVelocity({1.0, 0.0, 0.0});
-    virtualParticleContainer virtualParticles;
-    virtualParticles.setUseDevice(true);
-    virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
-    owners.copyHostToDeviceAsync();
-    virtualParticles.copyHostToDeviceAsync();
-    cuda::launchResetVirtualParticleKinematicsReference(virtualParticles, owners);
-    const auto wallParticle = [&]
-    {
-        cuda::launchClearVirtualParticleKinematics(virtualParticles);
-        cuda::launchAccumulateVirtualParticleKinematics(virtualParticles, owners, Vec3::zero(), Real{0.01});
-        cuda::launchPrepareVirtualParticleKinematics(virtualParticles, owners, Vec3::zero(), 1);
-        virtualParticles.copyDeviceToHostAsync();
-        host_device_detail::synchronize(nullptr);
-    };
-    wallParticle();
-    requireNear(virtualParticles.host()[0].acceleration(), Vec3::zero(), "GPU constant prescribed motion must have zero difference acceleration");
-    owners.host()[0].setVelocity({1.02, 0.0, 0.0});
-    owners.host()[0].setAngularVelocity({0.0, 0.0, 0.03});
-    owners.copyHostFieldToDeviceAsync<pointMass::velocityField>();
-    owners.copyHostFieldToDeviceAsync<rigidBody::angularVelocityField>();
-    wallParticle();
-    requireNear(virtualParticles.host()[0].acceleration(), {2.0, 3.0, 0.0}, "GPU prescribed linear and angular acceleration must use velocity differences");
-    const Vec3 previous = virtualParticles.host()[0].velocity();
-    owners.host()[0].setOrientation({std::cos(0.005), 0.0, 0.0, std::sin(0.005)});
-    owners.copyHostFieldToDeviceAsync<rigidBody::orientationField>();
-    const Vec3 current = owners.host()[0].velocity() + math::cross(owners.host()[0].angularVelocity(), math::rotateUnit(owners.host()[0].orientation(), Vec3::unitX()));
-    wallParticle();
-    requireNear(virtualParticles.host()[0].acceleration(), (current - previous) / 0.01, "GPU prescribed rotation must not double count centripetal acceleration");
-}
-
 void testDeviceHeldTorqueAndKDKBudget()
 {
     LSParticleContainer owners;
@@ -957,7 +944,8 @@ void testDeviceHeldTorqueAndKDKBudget()
     const Vec3 baseTorque{3.0, 0.0, 0.0};
     owners.host()[0].setForce(baseForce);
     owners.host()[0].setTorque(baseTorque);
-    LSBoundaryLoadContainer loads;
+    FluidForceAndTorqueContainer loads;
+    AppliedLoadContainer applied;
     virtualParticleContainer virtualParticles;
     virtualParticles.setUseDevice(true);
     virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
@@ -968,18 +956,21 @@ void testDeviceHeldTorqueAndKDKBudget()
     const Real halfAngle = math::pi / 8.0;
     owners.host()[0].setOrientation({std::cos(halfAngle), 0.0, 0.0, std::sin(halfAngle)});
     owners.copyHostFieldToDeviceAsync<rigidBody::orientationField>();
-    cuda::launchComposeSPHLoads(owners, loads, nullptr, true);
-    cuda::launchComposeSPHLoads(owners, loads);
+    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
+    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
     owners.copyDeviceToHostAsync();
+    applied.copyDeviceToHostAsync();
     host_device_detail::synchronize(nullptr);
-    requireNear(owners.host()[0].force(), baseForce + Vec3::unitY(), "GPU must preserve the base and apply the hydraulic load once");
-    requireNear(owners.host()[0].torque(), baseTorque + Vec3::unitZ(), "GPU must hold world torque while owner orientation changes");
+    requireNear(applied.host().front().force_, baseForce + Vec3::unitY(), "GPU must preserve the base and apply the hydraulic load once");
+    requireNear(applied.host().front().torque_, baseTorque + Vec3::unitZ(), "GPU must hold world torque while owner orientation changes");
+    requireNear(owners.host()[0].force(), baseForce, "GPU load composition must preserve raw mechanical force", 0.0);
+    requireNear(owners.host()[0].torque(), baseTorque, "GPU load composition must preserve raw mechanical torque", 0.0);
     const virtualParticleContainer emptyVirtualParticles;
     cuda::launchCollectSPHHydraulicLoads(emptyVirtualParticles, owners, loads);
-    cuda::launchComposeSPHLoads(owners, loads);
-    owners.copyDeviceToHost();
-    requireNear(owners.host()[0].force(), baseForce, "GPU must clear previous hydraulic force when no wall samples remain");
-    requireNear(owners.host()[0].torque(), baseTorque, "GPU must preserve the base torque when no wall samples remain");
+    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
+    applied.copyDeviceToHost();
+    requireNear(applied.host().front().force_, baseForce, "GPU must clear previous hydraulic force when no wall samples remain");
+    requireNear(applied.host().front().torque_, baseTorque, "GPU must preserve the base torque when no wall samples remain");
     owners.host()[0].setForce(Vec3::zero());
     owners.host()[0].setTorque(Vec3::zero());
     owners.copyHostFieldToDeviceAsync<rigidBody::forceField>();
@@ -987,7 +978,7 @@ void testDeviceHeldTorqueAndKDKBudget()
     virtualParticles.host()[0].setForce({0.0, 4.0, 0.0});
     virtualParticles.copyHostFieldToDeviceAsync<pointMass::forceField>();
     cuda::launchCollectSPHHydraulicLoads(virtualParticles, owners, loads);
-    cuda::launchComposeSPHLoads(owners, loads, nullptr, true);
+    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
 
     SPHParticleContainer fluid;
     fluid.setUseDevice(true);
@@ -1001,12 +992,19 @@ void testDeviceHeldTorqueAndKDKBudget()
     cuda::launchIntegrateSPHPosition(fluid, 0.5 * interval);
     cuda::launchIntegrateSPHVelocity(fluid, Vec3::zero(), interval);
     cuda::launchIntegrateSPHPosition(fluid, 0.5 * interval);
+    const auto kick = [&]
+    {
+        auto view = cuda::detail::makeIntegrationDeviceView(owners);
+        view.force_ = applied.device<ForceAndTorque::forceField>();
+        view.torque_ = applied.device<ForceAndTorque::torqueField>();
+        cuda::detail::launchVelocityAndAngularVelocityIntegration(view, Vec3::zero(), 0.5 * step, static_cast<int>(owners.deviceSize()), nullptr);
+    };
     for (int index = 0; index < stepCount; ++index)
     {
-        cuda::launchVelocityAndAngularVelocityIntegration(owners, Vec3::zero(), 0.5 * step);
+        kick();
         cuda::launchPositionAndOrientationIntegration(owners, step);
-        cuda::launchComposeSPHLoads(owners, loads);
-        cuda::launchVelocityAndAngularVelocityIntegration(owners, Vec3::zero(), 0.5 * step);
+        cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
+        kick();
     }
     owners.copyDeviceToHostAsync();
     fluid.copyDeviceToHostAsync();
@@ -1067,14 +1065,10 @@ int main()
     {
         testGroupedBoundaryLoads();
         testHeldWorldTorqueAndKDKBudget();
-        testCompleteEndpointAcceleration();
-        testExternalLoadsFollowHydraulicWrench(executionMode::CPU);
-        testPrescribedAccelerationHistory();
-        testFiniteMassPrescribedVirtualParticles();
-        testFiniteMassPrescribedSolver(executionMode::CPU);
-        testLazyBoundaryMotionAfterInitialization();
-        testPrescribedHistoryAcrossObservation(executionMode::CPU);
-        testPrescribedRotationDifference();
+        testCompleteEndpointAcceleration(executionMode::CPU);
+        testFluidLoadsBeforeExternalLoads(executionMode::CPU);
+        testVirtualParticleEndpointKinematics(executionMode::CPU);
+        testPrescribedEndpointAcrossObservation(executionMode::CPU);
         testCoupledMomentumAndObservations(executionMode::CPU);
         testCoupledMomentumAndObservations(executionMode::CPU, 0.2);
         testCoupledSolveContinuation(executionMode::CPU);
@@ -1083,12 +1077,13 @@ int main()
         testLateFluidVirtualParticles(executionMode::CPU);
         testBoundaryRetryAndOwnerRemoval(executionMode::CPU);
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-        testDevicePrescribedAcceleration();
-        testExternalLoadsFollowHydraulicWrench(executionMode::GPU);
-        testExternalLoadsFollowHydraulicWrench(executionMode::Hybrid);
-        testFiniteMassPrescribedSolver(executionMode::GPU);
-        testFiniteMassPrescribedSolver(executionMode::Hybrid);
-        testPrescribedHistoryAcrossObservation(executionMode::Hybrid);
+        testVirtualParticleEndpointKinematics(executionMode::GPU);
+        testFluidLoadsBeforeExternalLoads(executionMode::GPU);
+        testFluidLoadsBeforeExternalLoads(executionMode::Hybrid);
+        testCompleteEndpointAcceleration(executionMode::GPU);
+        testCompleteEndpointAcceleration(executionMode::Hybrid);
+        testPrescribedEndpointAcrossObservation(executionMode::GPU);
+        testPrescribedEndpointAcrossObservation(executionMode::Hybrid);
         testDeviceHeldTorqueAndKDKBudget();
         testCoupledMomentumAndObservations(executionMode::GPU);
         testCoupledMomentumAndObservations(executionMode::Hybrid);

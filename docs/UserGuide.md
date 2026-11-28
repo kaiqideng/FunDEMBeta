@@ -804,9 +804,10 @@ simulation.setExecutionMode(executionMode::GPU);  // CPU, GPU, or Hybrid.
 One neighborhood cache owns the active backend's search structures and
 the positions used to check reuse. The CPU path builds compressed fluid
 and wall neighbor lists from uniform grids and uses OpenMP when enabled.
-The GPU path queries its two device grids directly. Hybrid transfers the
-virtual-sample reaction forces at the acoustic update. The CPU sums them
-into a force and torque per LS owner and holds those loads across the
+The GPU path queries its two device grids directly. Hybrid uploads the
+LS reference positions used as torque origins, including those of fixed walls.
+The device reduces the fluid reaction by owner. The host receives one force
+and torque per owner at each acoustic update and holds those loads across the
 following DEM steps.
 
 ## 8. Contact models and search
@@ -1150,19 +1151,17 @@ behaviour.
 
 ## 10. User-defined external force and torque
 
-The solver assembles Contact and Bond loads before calling the external-load
-hooks. Gravity enters velocity integration separately from the stored force.
-In `SPHDEM`, `addLSParticleExternalForceAndTorque()` receives the Contact and
-Bond loads already combined with the held fluid reaction. Add the current
-external loads in this hook. Put damping and prescribed-motion projection in
-`finalizeLSParticleLoads()`, which receives the result after the external
-loads have been added.
+`SphereDEM` and `LSDEM` assemble Contact and Bond loads before calling their
+external-load hooks. `SPHDEM` uses `applySolidLoadControls()` after assembling
+the current Contact, Bond and hydraulic loads. Use that hook to add external
+loads, then apply damping and prescribed-motion projection. Gravity enters
+velocity integration separately.
 
-At the start of a new acoustic interval, the solver combines the saved Contact
-and Bond loads with the new fluid reaction, then runs the external hook and
-finalizer before the first solid kick. Evaluate external loads from the current
-state each time. Advance any persistent history elsewhere, since the hook
-can run twice at one solid time.
+At a new acoustic interval, the solver advances the fluid first, then uses
+the resulting hydraulic load and the mechanical loads already in the LS
+particle fields. It applies controls to the fresh combination before the
+first solid kick. Advance persistent history on the accepted step schedule,
+since load controls can run twice at one solid time.
 
 Use the host overloads for CPU and Hybrid solids and the CUDA overloads for
 GPU solids. The CUDA overloads work on the supplied solver stream. See the
@@ -1195,14 +1194,14 @@ This override affects host sphere storage only. Use this class on CPU until
 you have implemented its device hook; selecting GPU/Hybrid does not translate
 the CPU loop into a CUDA kernel.
 
-The level-set CPU hook is:
+For `LSDEM` and the LS side of `SphereDEM`, the CPU hook is:
 
 ```cpp
 void addLSParticleExternalForceAndTorque(
     fundem::LSParticleContainer::host_container_type&) override;
 ```
 
-GPU hooks receive device-field views:
+The `SphereDEM` and `LSDEM` GPU hooks receive device-field views:
 
 ```cpp
 void addSphereExternalForceAndTorque(
@@ -1211,7 +1210,21 @@ void addLSParticleExternalForceAndTorque(
     fundem::LSParticle::device_type, cudaStream_t stream) override;
 ```
 
-Implement device overrides in a CUDA translation unit, launch the user kernel on the supplied stream, and modify the supplied force/torque arrays in place. Override only the overload matching the storage selected for that particle type.
+For `SPHDEM`, the load-control overloads are:
+
+```cpp
+void applySolidLoadControls(
+    const fundem::LSParticleContainer::host_container_type& particles,
+    std::vector<fundem::ForceAndTorque>& loads) override;
+void applySolidLoadControls(
+    fundem::LSParticle::device_type particles, cudaStream_t stream) override;
+```
+
+On the host, read kinematics from `particles` and adjust force and torque in
+`loads`. The device view points its force and torque fields at the equivalent
+applied load buffers. Synchronized observations expose these applied loads.
+Implement device overrides in a CUDA translation unit and launch on the
+supplied stream.
 
 ## 11. Time stepping and solve lifecycle
 
@@ -1556,11 +1569,12 @@ are optional. [SPH stage coordination](../src/solver/README.md#sph-stage-coordin
 
 ### 14.4 Level-set walls
 
-A derived solver can identify individual LS owners with continuous prescribed
-motion through `prescribedLSMotionMask()`. Boundary acceleration then comes
-from the sampled trajectory on CPU, GPU, and Hybrid. A marked owner retains
-its physical mass and inertia. It uses the existing kinematic startup rule
-until a previous velocity sample is available.
+CPU, GPU, and Hybrid apply the same wall kinematics to fixed, force-driven,
+and prescribed LS owners. For moving boundaries each solid step accumulates
+motion by LS owner. The acoustic update uses those sums to evaluate the mean
+velocity of each virtual particle. A velocity reset or a changed prescribed
+trajectory begins a fresh motion reference at the synchronized event or reset
+step.
 
 SPH boundaries use fixed or movable `LSParticle` owners. When fluid is available, `SPHDEM` samples each new LS owner on a uniform lattice at the configured SPH spacing, anchored by the current first fluid particle. It interpolates the level-set grid to retain solid-side samples within the two-smoothing-length boundary band. Owners added before any fluid are sampled when fluid first becomes available. Users do not add virtual particles directly.
 
@@ -1600,11 +1614,14 @@ into a force and a world-frame torque for each LS owner. Each of the `N`
 solid substeps uses that same fluid load in both half kicks. Contact,
 Bond and other solid forces continue to update on the DEM schedule.
 
-Wall geometry uses the current solid pose. Boundary velocity and
-acceleration use the preceding solid interval's averages, with
-instantaneous kinematics at startup. This is explicit partitioned
-coupling. Energy conservation and stability for strong fluid-solid
-coupling require separate verification.
+Wall geometry uses the current solid pose. Wall velocity is averaged over
+the preceding completed DEM interval. Wall acceleration is the difference
+between the end and start virtual-particle velocities divided by that
+interval's actual duration. Those velocities include the owner's rotation.
+At startup or after a kinematic reset, the fluid uses the current point
+velocity and zero acceleration until an interval completes. This is explicit
+partitioned coupling. Energy conservation and stability for strong
+fluid-solid coupling require separate verification.
 
 Use `observeCurrentState(callback)` at a synchronization point to read the
 actual integrated fluid and solid state at the same time. Plain `step()`
@@ -1675,8 +1692,9 @@ Rigid-particle broad-phase cost depends on populated grid cells and candidate co
 Level-set resolution controls both memory and narrow-phase work. Refine the signed-distance grid and surface only as far as contact accuracy requires. Reuse one geometry descriptor for particles with the same shape; host LS particles intentionally retain contiguous geometry data for fast CPU access, while GPU kernels use the centralized geometry container.
 
 At the start of each advection interval, SPH builds the neighborhood after
-applying source and boundary updates. The first density half-step uses that
-fresh search. At later acoustic starts, the solver checks fluid displacement
+applying source and boundary updates. Free-surface classification and the
+density reset share one neighbor traversal, followed by density write-back.
+The first density half-step uses the fresh search. At later acoustic starts, the solver checks fluid displacement
 and includes wall displacement if the boundary can move. Both position half
 drifts check fluid displacement only. Excessive displacement triggers an early
 rebuild. A very small smoothing length increases particle count, while an
@@ -1691,7 +1709,7 @@ The frame log reports allocated FunDEM device memory. This is container capacity
 
 ### 15.5 Stability before speed
 
-A larger DEM step is useful only while resolving the stiffest contact or bond mode. For SPH, the solver separately evaluates acoustic and advection limits and quantizes both to DEM-step multiples. Do not raise the design velocity merely to obtain a different sound speed without checking density variation and Mach number. Invalid SPH state statistics indicate a physical or numerical failure and should be diagnosed instead of hidden by reducing output frequency.
+A larger DEM step is useful only while resolving the stiffest contact or bond mode. For SPH, the solver evaluates acoustic and advection limits and quantizes the next acoustic interval once to a DEM-step multiple. Do not raise the design velocity merely to obtain a different sound speed without checking density variation and Mach number. Invalid SPH state statistics indicate a physical or numerical failure and should be diagnosed instead of hidden by reducing output frequency.
 
 ## 16. Source tree and API documentation
 

@@ -304,9 +304,12 @@ directly. CPU fluid rows exclude the query particle. Both representations
 use the original particle indices. CPU interaction functions read the
 neighborhood when evaluating their stage.
 
-The neighborhood also owns the reference positions and validity flag.
-At an advection start the solver builds the search and uses it directly for the
-first density half-step. Within the same advection interval, acoustic-start
+The neighborhood also owns the reference positions, validity flag and
+reusable density work buffer. At an advection start, one neighbor pass
+classifies the free surface using the old densities and stages updated
+densities for unconstrained particles. A separate pass writes the densities
+and pressures before viscosity and the first density half-step use the fresh
+search. Within the same advection interval, acoustic-start
 checks compare fluid displacement and include wall displacement when the
 boundary can move. Checks after the two DKD half drifts use fluid positions
 only. The displacement limit is half the search skin. Invalid references,
@@ -326,47 +329,56 @@ its physical local torque arm, not a period-length image displacement.
 Default-disabled domains preserve ordinary nonperiodic searches. Device grid
 and interaction launchers receive the caller's `cudaStream_t` explicitly.
 
-Virtual particles stay grouped by LS owner as solids enter or leave. The host
-coupling reduces reactions over contiguous owner ranges in virtual-particle
-order. The device path accumulates force and torque directly on each owner.
-Both paths use the virtual particle's moment arm about its owner to compute
-world torque. Each `LSBoundaryLoads` stores two `Wrench` values, one for the Contact/Bond force and torque and one for the hydraulic reaction.
+Virtual particles stay grouped by LS owner as solids enter or leave.
+`VirtualParticleMotion` owns the host owner ranges and updates virtual-particle
+kinematics.
+CPU reduces reactions over each contiguous owner range in virtual-particle
+order. GPU and Hybrid reduce reactions to LS owners on the device, using
+each virtual particle's moment arm about its owner to compute world torque.
+Hybrid returns one force and torque per LS owner to the host. `SPHDEM`
+stores the held fluid force and torque separately from the applied force
+and torque used by the solid half kicks.
 
-CPU and Hybrid allocate velocity and acceleration sums for each virtual
-particle on the first moving-boundary DEM step after initialization.
-Instantaneous preparation, stationary boundaries and the GPU host mirror
-use the virtual particle geometry and fields directly. The host sums retain their
-storage between acoustic intervals and clear their values after use.
-Topology initialization releases that storage. The per-owner load cache
-has an independent lifetime.
+When boundaries move, each virtual particle calculates its world velocity
+using its owner's current translation velocity, angular velocity and
+orientation at each DEM left endpoint. The first sample initializes the
+running sum and start point velocity. Later samples add to the sum. The
+acoustic projection divides the sum by the number of completed DEM steps
+and uses the change from the saved start velocity to the ending point
+velocity over the actual interval duration to compute acceleration.
 
-At the start of an acoustic interval, `SPHDEM` refreshes moving virtual-particle
-positions and normals from their owners' poses. It uses averaged velocity and
-acceleration from the preceding solid steps, or instantaneous kinematics at
-startup. It advances SPH with DKD and collects the new hydraulic wrench. Both
-halves of each DEM KDK step use that wrench throughout the interval.
+At an acoustic start, `SPHDEM` refreshes virtual-particle positions and
+normals from the current owners. The fluid uses the average wall velocity
+and endpoint-based acceleration from the preceding completed interval.
+Before an interval completes, startup and deliberate kinematic edits use the
+current point velocity and zero acceleration. SPH advances with DKD and
+collects the new fluid force and torque. Both halves of each DEM KDK step
+use those values throughout the interval.
 
-Ordinary DEM assembly saves the Contact and Bond loads and adds the held
-fluid reaction in one pass over the LS owners. The solver then evaluates
-`addLSParticleExternalForceAndTorque()` and calls `finalizeLSParticleLoads()`
-for damping and constraints. At an acoustic refresh it combines the saved
-Contact and Bond loads with the new fluid reaction and reevaluates both hooks
-before the first half kick. Each reevaluation starts from the freshly
-composed loads. Regular DEM assembly owns Contact and Bond history updates.
-The same CUDA stream orders the device operations.
+DEM assembly writes raw Contact and Bond loads into the LS particle force
+and torque fields. A pass over the LS owners combines those fields with the
+held hydraulic reaction in `appliedLoads_`. `applySolidLoadControls()`
+adjusts that applied load for external forces, damping and constraints.
+An acoustic refresh combines the raw fields with the new fluid reaction and
+runs the control hook before the first half kick. Regular DEM assembly owns
+Contact and Bond history updates. The same CUDA stream orders the device
+operations.
 
 `SPHDEM` retains existing owner-local virtual particles across runtime initialization
-and appends virtual particles for new LS owners. Owner-map and
-kinematic-reference refreshes use that collection. Removing LS owners
+and appends virtual particles for new LS owners. Owner-map refreshes use
+that collection. Removing LS owners
 retains the surviving virtual-particle order and remaps owner indices. CPU, GPU and Hybrid then refresh their required search storage and current loads; search-grid rebuilding itself leaves local sampling intact.
 
 Observations use the integrated fluid state at a synchronized acoustic
-endpoint. `SPHDEM` temporarily presents the current solid-boundary geometry
-and wall statistics derived from the completed solid interval. This keeps
+endpoint. `SPHDEM` temporarily presents the applied solid force and torque,
+current solid-boundary geometry and wall statistics derived from the completed
+solid interval. This keeps
 search references, wall velocity history and held reactions available for
-continued integration. In Hybrid, the device supplies wall reaction and
-volume fields for observation, and the host keeps wall kinematics and the
-previous virtual-particle velocity.
+continued integration. The GPU snapshot includes one LS state transfer;
+follow-up host synchronization reuses that snapshot. In Hybrid, the device
+supplies per-virtual-particle force, viscous prior force and effective volume
+for observation. The host retains the virtual particles' kinematics and
+start point velocities.
 
 ## History Debugging Checklist
 

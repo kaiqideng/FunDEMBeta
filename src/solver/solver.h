@@ -8,6 +8,7 @@
 #include "data/vtuWriter.h"
 #include "math/Vector3.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -229,7 +230,7 @@ private:
     bool vtuOutputEnabled_{true};                     ///< Preserve VTU output for existing core callers.
     vtuFormat vtuOutputFormat_{vtuFormat::binary};    ///< VTU serialization format.
     int outputStepInterval_{0};                       ///< DEM steps between output frames.
-    int nextOutputStep_{0};                           ///< Next scheduled output step.
+    std::int64_t nextOutputStep_{0};                    ///< Next scheduled output step.
     int outputFrameCount_{0};                         ///< Number of frames already written.
     bool initialized_{false};                         ///< Whether backend state matches the host model.
     bool firstSolve_{true};                           ///< Whether output cleanup is still pending.

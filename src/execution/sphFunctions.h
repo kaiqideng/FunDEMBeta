@@ -12,7 +12,6 @@
 namespace fundem::execution
 {
 
-using math::Mat3;
 using math::Quaternion;
 using math::Real;
 using math::Vec3;
@@ -475,47 +474,6 @@ FUNDEM_MATH_HD inline void calculateVirtualParticlePositionAndNormal(Vec3& posit
 FUNDEM_MATH_HD inline Vec3 calculateVirtualParticleVelocity(const Vec3& ownerVelocity, const Vec3& ownerAngularVelocity, const Vec3& leverArm) noexcept
 {
     return ownerVelocity + math::cross(ownerAngularVelocity, leverArm);
-}
-
-/** Accumulates virtual-particle kinematics implied by one owner rigid body. */
-FUNDEM_MATH_HD inline void accumulateVirtualParticleVelocityAndAcceleration(Vec3& velocity,
-                                                                            Vec3& acceleration,
-                                                                            const Vec3& localPosition,
-                                                                            const Quaternion& ownerOrientation,
-                                                                            const Vec3& ownerVelocity,
-                                                                            const Vec3& ownerAngularVelocity,
-                                                                            const Vec3& ownerForce = Vec3::zero(),
-                                                                            const Vec3& ownerTorque = Vec3::zero(),
-                                                                            Real ownerInverseMass = 0.0,
-                                                                            const Mat3& ownerInertiaTensor = Mat3::zero(),
-                                                                            const Mat3& ownerInverseInertiaTensor = Mat3::zero(),
-                                                                            const Vec3& gravity = Vec3{0.0, 0.0, -9.81}) noexcept
-{
-    const Vec3 leverArm = math::rotateUnit(ownerOrientation, localPosition);
-    velocity += calculateVirtualParticleVelocity(ownerVelocity, ownerAngularVelocity, leverArm);
-    acceleration += math::cross(ownerAngularVelocity, math::cross(ownerAngularVelocity, leverArm));
-    if (ownerInverseMass <= 0.0)
-    {
-        return;
-    }
-    const Vec3 angularMomentum = math::rotateUnit(ownerOrientation, ownerInertiaTensor * math::inverseRotateUnit(ownerOrientation, ownerAngularVelocity));
-    const Vec3 angularAcceleration =
-        math::rotateUnit(ownerOrientation, ownerInverseInertiaTensor * math::inverseRotateUnit(ownerOrientation, ownerTorque - math::cross(ownerAngularVelocity, angularMomentum)));
-    const Vec3 linearAcceleration = ownerInverseMass * ownerForce + gravity;
-    acceleration += linearAcceleration + math::cross(angularAcceleration, leverArm);
-}
-
-/** Samples prescribed motion without adding a second centripetal term. */
-FUNDEM_MATH_HD inline void accumulatePrescribedSPHKinematics(math::Vec3& velocitySum,
-                                                            math::Vec3& accelerationSum,
-                                                            math::Vec3& previousVelocity,
-                                                            const math::Vec3& currentVelocity,
-                                                            math::Real timeStep) noexcept
-{
-    velocitySum += currentVelocity;
-    if (timeStep > 0.0)
-        accelerationSum += (currentVelocity - previousVelocity) / timeStep;
-    previousVelocity = currentVelocity;
 }
 
 /** Maps a visited cell back into its periodic axis, without duplicating cells. */

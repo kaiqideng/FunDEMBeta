@@ -65,7 +65,11 @@ device storage = one allocation per field + active deviceSize
 
 Asynchronous copies enqueue work on the supplied stream. The host buffer must remain valid until the stream is synchronized. Compound containers coordinate their member copies and synchronize at the public synchronous boundary.
 
-Use field copies for data with split host/device ownership. Hybrid SPH observations download the wall reaction, viscous prior force, and effective volume. Wall kinematics and the previous sample velocity remain authoritative on the host.
+Use field copies for data with split host/device ownership. Hybrid SPH
+downloads one hydraulic force and torque per LS owner when fluid advances.
+During an observation it also downloads the virtual-particle force, viscous
+prior force and effective volume fields. Wall kinematics and the LS owners'
+start-of-interval motion references remain authoritative on the host.
 
 The append operation is deliberately synchronous: it fences only the supplied stream before returning, so repeated emission batches may immediately grow or modify the Host vector without invalidating an in-flight transfer. Existing device work must use that stream (or be ordered before it); concurrent access from another stream is not supported during append. An empty suffix does nothing, and a Host vector shorter than the active Device prefix is rejected. Ordinary `resizeDevice()` retains its existing discard-on-growth semantics; use the explicit append operation for newly emitted particles rather than uploading stale Host copies over evolving Device state.
 

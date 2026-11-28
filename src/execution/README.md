@@ -141,10 +141,10 @@ kick–drift–kick (KDK). The solver chooses the acoustic duration before the
 fluid update so each required observation uses a synchronized endpoint.
 Each acoustic update aggregates virtual-wall reactions
 into one world-frame force and torque per LS body. The solver combines the
-Contact/Bond and hydraulic wrenches before applying external loads, damping
-and constraints. This order applies during ordinary solid force assembly and
-when a new acoustic interval refreshes the hydraulic wrench ahead of the first
-solid kick. CPU and Hybrid assemble solid loads on the host. GPU assembles
+Contact and Bond force and torque with the fluid force and torque before
+applying external loads, damping and constraints. This order applies during
+ordinary solid force assembly and when a new acoustic interval refreshes the
+fluid force and torque ahead of the first solid kick. CPU and Hybrid assemble solid loads on the host. GPU assembles
 them on the device.
 
 The optional `math::periodicDomain` in `FluidInteractionParameters` supplies
@@ -158,7 +158,7 @@ contacts follow their own application-level policy.
 Derived applications can append fluid, prescribe selected fluid fields, and
 change effective wall volumes through the solver's stage hooks. The core
 continues to own acoustic-stage ordering, search invalidation, and
-hydraulic-wrench assembly. [SPH stage coordination](../solver/README.md#sph-stage-coordination)
+assembly of fluid force and torque. [SPH stage coordination](../solver/README.md#sph-stage-coordination)
 
 ## Review Checklist for a New Formula
 

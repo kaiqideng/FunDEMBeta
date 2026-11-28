@@ -244,7 +244,7 @@ void solver::writeOutput()
                       << deviceMemoryGB() << " GB" << std::defaultfloat << std::endl;
         });
     ++outputFrameCount_;
-    nextOutputStep_ = stepCount_ + outputStepInterval_;
+    nextOutputStep_ = static_cast<std::int64_t>(stepCount_) + outputStepInterval_;
 }
 
 void solver::observeCurrentState(const std::function<void(const solver&)>& observer)
@@ -307,7 +307,7 @@ void solver::solve(int numberOfSteps)
     const int stepsToSynchronization = stepsUntilSynchronized();
     if (stepsToSynchronization > numberOfSteps)
         throw std::logic_error("The solve would end before the current synchronization point.");
-    if (outputStepInterval_ > 0 && stepsToSynchronization > std::max(0, nextOutputStep_ - stepCount_))
+    if (outputStepInterval_ > 0 && stepsToSynchronization > std::max<std::int64_t>(0, nextOutputStep_ - stepCount_))
         throw std::logic_error("The next output is due before the current synchronization point.");
     if (firstSolve_)
     {
@@ -324,7 +324,9 @@ void solver::solve(int numberOfSteps)
     writeOutputIfDue();
     for (int stepsRemaining = numberOfSteps; stepsRemaining > 0; --stepsRemaining)
     {
-        const int bound = outputStepInterval_ > 0 ? std::min(stepsRemaining, nextOutputStep_ - stepCount_) : stepsRemaining;
+        const int bound = outputStepInterval_ > 0
+                              ? static_cast<int>(std::min<std::int64_t>(stepsRemaining, nextOutputStep_ - stepCount_))
+                              : stepsRemaining;
         step(bound);
         writeOutputIfDue();
     }

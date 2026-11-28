@@ -69,7 +69,7 @@ The moving-object types generally extend the base `DeviceLayout`. Virtual wall s
 | `particle` | Radius and material index |
 | `LSParticle` | Geometry index only; grid/surface arrays are shared through the geometry container |
 | `SPHParticle` | Density, pressure, density rate, free-surface and constraint flags, viscous prior force |
-| `virtualParticle` | Local position and normal, effective volume, LS owner index, world normal, acceleration, prior force, and previous sampled velocity |
+| `virtualParticle` | Local position and normal, effective volume, LS owner index, world normal, acceleration and viscous prior force |
 
 The host object may contain additional references or vectors. Their absence from `DeviceLayout` is intentional. Kernel code receives lightweight device views assembled from the active field arrays.
 
@@ -135,12 +135,14 @@ Each LS owner is sampled once when fluid particles are available. New owners use
 
 Within the same solver, later initialization retains existing owner-local positions, normals and sample order and appends samples only for new LS owners. Fluid motion or an LS pose change therefore leaves the accepted local discretization intact. Coupling refreshes world positions and normals from the current owner pose, together with velocity, acceleration and loads. An application boundary hook can set a sample's active volume while retaining its local geometry and slot. Removing LS owners keeps surviving samples in order and remaps their owner indices through the returned compaction map. A legal explicit spacing or smoothing-length change invalidates the sampling and causes a fresh generation on the next initialization.
 
-`virtualParticleCoupling` owns the host owner ranges and allocates the
-velocity and acceleration sums when CPU or Hybrid first samples a moving
-boundary. Startup evaluates instantaneous kinematics from the owner
-state. Each sample keeps the previous world velocity for finite-difference
-prescribed motion. CPU and Hybrid use the host field. GPU uses its device field.
-The previous velocity survives the resets of the interval sums.
+`VirtualParticleMotion` owns the host owner ranges. A moving wall sample
+evaluates its world velocity from the current rigid owner at each DEM left
+endpoint. Its velocity field holds the running sum until the next acoustic
+projection publishes the mean. The first sample initializes that sum and
+saves the start point velocity. Acceleration uses the difference between the
+end and start point velocities over the actual interval duration. Startup
+uses the current point velocity and zero acceleration. CPU, GPU and Hybrid
+use the same calculation.
 [Boundary coupling implementation](../interaction/sphInteraction.h).
 
 ## Spatial-Grid Ownership

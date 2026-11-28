@@ -12,6 +12,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cstddef>
+
 namespace fundem::cuda
 {
 
@@ -22,48 +24,39 @@ math::Real maximumSPHNeighborDisplacementSquared(const SPHParticleContainer& par
                                                  cudaStream_t stream,
                                                  bool checkBoundary = true);
 
-/** Clears virtual-particle velocity and acceleration sums. */
-void launchClearVirtualParticleKinematics(virtualParticleContainer& virtualParticles, cudaStream_t stream = nullptr);
-/** Accumulates owner-body kinematics. An optional device mask identifies prescribed LS owners. */
-void launchAccumulateVirtualParticleKinematics(virtualParticleContainer& virtualParticles,
-                                               const LSParticleContainer& LSParticles,
-                                               const math::Vec3& gravity,
-                                               math::Real timeStep,
-                                               cudaStream_t stream = nullptr,
-                                               const unsigned char* prescribedOwners = nullptr);
-/** Resets the prescribed-motion difference after initial external motion hooks have run. */
-void launchResetVirtualParticleKinematicsReference(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, cudaStream_t stream = nullptr);
-/** Refreshes boundary pose and averaged motion. Instantaneous prescribed motion uses the optional device owner mask. */
+/** Samples each wall point at the start of a solid step. The first step begins a new sum. */
+void launchAccumulateVirtualParticleVelocity(virtualParticleContainer& virtualParticles,
+                                             const LSParticleContainer& LSParticles,
+                                             bool firstStep,
+                                             cudaStream_t stream = nullptr);
+/** Refreshes the wall pose, averages point velocity and derives acceleration from the interval endpoints. */
 void launchPrepareVirtualParticleKinematics(virtualParticleContainer& virtualParticles,
                                             const LSParticleContainer& LSParticles,
-                                            const math::Vec3& gravity,
                                             int completedDEMSteps,
-                                            cudaStream_t stream = nullptr,
-                                            const unsigned char* prescribedOwners = nullptr);
-/** Collects world hydraulic loads for the current acoustic interval. */
+                                            math::Real intervalDuration,
+                                            cudaStream_t stream = nullptr);
+/** Collects world hydraulic loads for device LS owners. */
 void launchCollectSPHHydraulicLoads(const virtualParticleContainer& virtualParticles,
                                    const LSParticleContainer& LSParticles,
-                                   LSBoundaryLoadContainer& loads,
+                                   FluidForceAndTorqueContainer& loads,
                                    cudaStream_t stream = nullptr);
-/** Sets LS totals from the saved base and held hydraulic loads. Captures newly assembled base loads when requested. */
-void launchComposeSPHLoads(LSParticleContainer& LSParticles, LSBoundaryLoadContainer& loads, cudaStream_t stream = nullptr, bool captureBase = false);
+/** Collects world hydraulic loads for Hybrid using uploaded world-space LS torque origins. */
+void launchCollectSPHHydraulicLoads(const virtualParticleContainer& virtualParticles,
+                                   const math::Vec3* deviceTorqueOrigins,
+                                   std::size_t ownerCount,
+                                   FluidForceAndTorqueContainer& loads,
+                                   cudaStream_t stream = nullptr);
+/** Combines the solid and fluid forces and torques for the next kick. */
+void launchComposeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
+                           AppliedLoadContainer& appliedLoads, cudaStream_t stream = nullptr);
 
-/** Detects free-surface SPH particles using fluid and boundary neighborhoods. */
-void launchUpdateSPHFreeSurface(SPHParticleContainer& particles,
-                                const virtualParticleContainer& virtualParticles,
-                                const spatialGridContainer::const_device_type& particleSpatialGrid,
-                                const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
-                                const FluidInteractionParameters& parameters,
-                                math::Real neighborSearchRadius,
-                                cudaStream_t stream = nullptr);
-/** Applies kernel-summation density reinitialization and updates pressure. */
-void launchReinitializeSPHDensity(SPHParticleContainer& particles,
-                                  const virtualParticleContainer& virtualParticles,
-                                  const spatialGridContainer::const_device_type& particleSpatialGrid,
-                                  const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
-                                  const FluidInteractionParameters& parameters,
-                                  math::Real neighborSearchRadius,
-                                  cudaStream_t stream = nullptr);
+/** Classifies the free surface and reinitializes unconstrained fluid densities. */
+void launchPrepareSPHDensityAndFreeSurface(SPHParticleContainer& particles,
+                                           const virtualParticleContainer& virtualParticles,
+                                           FluidNeighborhood& neighbors,
+                                           const FluidInteractionParameters& parameters,
+                                           math::Real neighborSearchRadius,
+                                           cudaStream_t stream = nullptr);
 /** Advances density with the Riemann continuity rate and refreshes pressure. */
 void launchUpdateSPHDensity(SPHParticleContainer& particles,
                             const virtualParticleContainer& virtualParticles,

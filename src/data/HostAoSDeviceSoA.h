@@ -372,8 +372,14 @@ public:
      */
     void copyDeviceToHostAsync(cudaStream_t stream = nullptr)
     {
+        copyDeviceToHostAsync(stream, [](auto, const auto* values) { return values; });
+    }
+
+    /** Enqueues a host observation with the given source selection for each device field. */
+    template <class DeviceFieldSource> void copyDeviceToHostAsync(cudaStream_t stream, DeviceFieldSource source)
+    {
         host_.resize(deviceSize_);
-        (copyOneDeviceToHostAsync<Fields>(deviceSize_, stream), ...);
+        (copyOneDeviceToHostAsync<Fields>(deviceSize_, source(Fields{}, fieldArray<Fields>().data()), stream), ...);
     }
 
     /**
@@ -412,7 +418,7 @@ public:
     template <class Tag> void copyDeviceFieldToHostAsync(cudaStream_t stream = nullptr)
     {
         requireSameSize("copyDeviceFieldToHostAsync()");
-        copyOneDeviceToHostAsync<field_type<Tag>>(deviceSize_, stream);
+        copyOneDeviceToHostAsync<field_type<Tag>>(deviceSize_, device<Tag>(), stream);
     }
 
     /** Copies one registered device field to the host and waits for @p stream. */
@@ -514,7 +520,8 @@ private:
     }
 
     /** Enqueues the contiguous-SoA-to-strided-AoS transfer for one field. */
-    template <class Field> void copyOneDeviceToHostAsync(std::size_t count, cudaStream_t stream)
+    template <class Field>
+    void copyOneDeviceToHostAsync(std::size_t count, const host_device_detail::fieldValueT<Field>* source, cudaStream_t stream)
     {
         if (count == 0)
         {
@@ -525,10 +532,11 @@ private:
         Value* destination = std::addressof(host_.front().*(Field::member));
 
 #if FUNDEM_HAS_CUDA
-        host_device_detail::checkCuda(cudaMemcpy2DAsync(destination, sizeof(HostObject), fieldArray<Field>().data(), sizeof(Value), sizeof(Value), count, cudaMemcpyDeviceToHost, stream),
+        host_device_detail::checkCuda(cudaMemcpy2DAsync(destination, sizeof(HostObject), source, sizeof(Value), sizeof(Value), count, cudaMemcpyDeviceToHost, stream),
                                       "cudaMemcpy2DAsync Device SoA -> Host AoS");
 #else
         (void)destination;
+        (void)source;
         (void)stream;
         host_device_detail::throwCUDAUnavailable();
 #endif

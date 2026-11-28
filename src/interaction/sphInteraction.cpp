@@ -157,7 +157,12 @@ void buildNeighborList(std::vector<int>& offsets, std::vector<int>& indices, int
         });
     }
 
-    std::partial_sum(offsets.begin() + 1, offsets.end(), offsets.begin() + 1);
+    std::partial_sum(offsets.begin() + 1, offsets.end(), offsets.begin() + 1, [](int total, int count)
+    {
+        if (count > std::numeric_limits<int>::max() - total)
+            throw std::length_error("The CPU SPH neighborhood has too many candidates to index.");
+        return total + count;
+    });
     indices.resize(static_cast<std::size_t>(offsets.back()));
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
@@ -208,43 +213,53 @@ void initializeSPHParticles(SPHParticleContainer& particles, Real referenceDensi
     }
 }
 
-void updateSPHFreeSurface(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
+void prepareSPHDensityAndFreeSurface(FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
 {
     auto& particleHost = particles.host();
     const auto& virtualParticleHost = virtualParticles.host();
     const int particleCount = static_cast<int>(particleHost.size());
+    Real* const newDensities = neighbors.hostAdvectionDensities(particleHost.size());
+    const auto& periodicDomain = parameters.periodicDomain_;
+    const Real smoothingLength = parameters.smoothingLength_;
+    const Real supportRadius = 2.0 * smoothingLength;
+    const Real referenceVolume = parameters.particleMass_ / parameters.referenceDensity_;
+    const Real selfKernel = execution::wendlandKernel3D(0.0, smoothingLength);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
 #endif
     for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
     {
         SPHParticle& particle = particleHost[particleIndex];
+        const bool reinitializeDensity = !particle.isConstrained();
         Real positionDivergence = 0.0;
+        Real kernelSum = selfKernel;
         for (const int neighbor : neighbors.fluidNeighbors(particleIndex))
         {
             const SPHParticle& neighborParticle = particleHost[neighbor];
+            const Vec3 separation = periodicDomain.minimumImage(particle.position() - neighborParticle.position());
             const Real neighborVolume = parameters.particleMass_ / execution::nonZeroDensity(neighborParticle.density());
-            positionDivergence += execution::freeSurfacePositionDivergenceContribution(parameters.periodicDomain_.minimumImage(particle.position() - neighborParticle.position()),
-                                                                                       neighborVolume,
-                                                                                       parameters.smoothingLength_);
+            positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, neighborVolume, smoothingLength);
+            if (reinitializeDensity)
+            {
+                const Real distance = math::norm(separation);
+                if (distance < supportRadius)
+                    kernelSum += execution::wendlandKernel3D(distance, smoothingLength);
+            }
         }
         for (const int neighbor : neighbors.wallNeighbors(particleIndex))
         {
             const virtualParticle& wall = virtualParticleHost[neighbor];
-            positionDivergence +=
-                execution::freeSurfacePositionDivergenceContribution(parameters.periodicDomain_.minimumImage(particle.position() - wall.position()), wall.volume(), parameters.smoothingLength_);
+            const Vec3 separation = periodicDomain.minimumImage(particle.position() - wall.position());
+            positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, wall.volume(), smoothingLength);
+            if (reinitializeDensity)
+                kernelSum += wall.volume() / referenceVolume * execution::wendlandKernel3D(math::norm(separation), smoothingLength);
         }
         particle.setFreeSurface(execution::isFreeSurface(positionDivergence));
+        if (reinitializeDensity)
+            newDensities[particleIndex] = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
     }
-}
 
-void reinitializeSPHDensity(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
-{
-    auto& particleHost = particles.host();
-    const auto& virtualParticleHost = virtualParticles.host();
-    const int particleCount = static_cast<int>(particleHost.size());
-    const Real supportRadius = 2.0 * parameters.smoothingLength_;
-    const Real referenceVolume = parameters.particleMass_ / parameters.referenceDensity_;
+    // Surface classification must see the old neighbor densities throughout its pass.
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
 #endif
@@ -252,25 +267,8 @@ void reinitializeSPHDensity(const FluidNeighborhood& neighbors, SPHParticleConta
     {
         SPHParticle& particle = particleHost[particleIndex];
         if (particle.isConstrained())
-        {
             continue;
-        }
-        Real kernelSum = execution::wendlandKernel3D(0.0, parameters.smoothingLength_);
-        for (const int neighbor : neighbors.fluidNeighbors(particleIndex))
-        {
-            const Real distance = math::norm(parameters.periodicDomain_.minimumImage(particle.position() - particleHost[neighbor].position()));
-            if (distance < supportRadius)
-            {
-                kernelSum += execution::wendlandKernel3D(distance, parameters.smoothingLength_);
-            }
-        }
-        for (const int neighbor : neighbors.wallNeighbors(particleIndex))
-        {
-            const virtualParticle& wall = virtualParticleHost[neighbor];
-            kernelSum +=
-                wall.volume() / referenceVolume * execution::wendlandKernel3D(math::norm(parameters.periodicDomain_.minimumImage(particle.position() - wall.position())), parameters.smoothingLength_);
-        }
-        const Real density = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
+        const Real density = newDensities[particleIndex];
         particle.setDensity(density);
         particle.setPressure(execution::computePressureFromDensity(density, parameters.referenceDensity_, parameters.soundSpeed_));
     }
@@ -501,7 +499,7 @@ BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticle
     for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
     {
         const virtualParticle& particle = particleHost[particleIndex];
-        const auto statistics = evaluateBoundaryMotionStatistics(particle.velocity(), particle.acceleration());
+        const auto statistics = evaluateMotionStatistics(particle.velocity(), particle.acceleration());
         maximumVelocity = std::max(maximumVelocity, statistics.maximumVelocity_);
         maximumAcceleration = std::max(maximumAcceleration, statistics.maximumAcceleration_);
         invalidValueCount += statistics.invalidValueCount_;
@@ -513,25 +511,6 @@ BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticle
 
 namespace fundem
 {
-namespace
-{
-
-math::Vec3 boundaryVelocity(const virtualParticle& wallParticle, const LSParticle& owner)
-{
-    return execution::calculateVirtualParticleVelocity(owner.velocity(),
-                                                       owner.angularVelocity(),
-                                                       math::rotateUnit(owner.orientation(), wallParticle.localPosition()));
-}
-
-void accumulateBoundaryMotion(math::Vec3& velocity, math::Vec3& acceleration, const virtualParticle& wallParticle, const LSParticle& owner, const math::Vec3& gravity, bool prescribed)
-{
-    const math::Real inverseMass = prescribed ? 0.0 : owner.inverseMass();
-    execution::accumulateVirtualParticleVelocityAndAcceleration(velocity, acceleration, wallParticle.localPosition(), owner.orientation(), owner.velocity(),
-                                                                 owner.angularVelocity(), owner.force(), owner.torque(), inverseMass,
-                                                                 owner.inertiaTensor(), owner.inverseInertiaTensor(), gravity);
-}
-
-} // namespace
 
 void FluidNeighborhood::buildHost(const SPHParticleContainer& particles,
                                 const virtualParticleContainer& walls,
@@ -544,14 +523,25 @@ void FluidNeighborhood::buildHost(const SPHParticleContainer& particles,
     invalidate();
     const auto& fluid = particles.host();
     const auto& boundary = walls.host();
+    constexpr auto maximumPopulation = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (fluid.size() > maximumPopulation || boundary.size() > maximumPopulation)
+        throw std::length_error("The CPU SPH neighborhood has too many particles to index.");
     const int fluidCount = static_cast<int>(fluid.size());
     const int wallCount = static_cast<int>(boundary.size());
     const auto fluidPosition = [&](int index) -> const math::Vec3& { return fluid[index].position(); };
     const auto wallPosition = [&](int index) -> const math::Vec3& { return boundary[index].position(); };
     const cpu::uniformSpatialGrid fluidGrid(fluidCount, fluidPosition, minimumBoundary, maximumBoundary, cellSize, periodicDomain);
-    const cpu::uniformSpatialGrid wallGrid(wallCount, wallPosition, minimumBoundary, maximumBoundary, cellSize, periodicDomain);
     cpu::buildNeighborList(fluidNeighbors_.offsets_, fluidNeighbors_.indices_, fluidCount, fluidPosition, fluidGrid, searchRadius, true);
-    cpu::buildNeighborList(wallNeighbors_.offsets_, wallNeighbors_.indices_, fluidCount, fluidPosition, wallGrid, searchRadius, false);
+    if (wallCount > 0)
+    {
+        const cpu::uniformSpatialGrid wallGrid(wallCount, wallPosition, minimumBoundary, maximumBoundary, cellSize, periodicDomain);
+        cpu::buildNeighborList(wallNeighbors_.offsets_, wallNeighbors_.indices_, fluidCount, fluidPosition, wallGrid, searchRadius, false);
+    }
+    else
+    {
+        wallNeighbors_.offsets_.clear();
+        wallNeighbors_.indices_.clear();
+    }
 
     auto& reference = positions_.host();
     const std::size_t count = fluid.size() + boundary.size();
@@ -604,36 +594,9 @@ bool FluidNeighborhood::needsRebuild(const SPHParticleContainer& particles, cons
     return exceedsSkin(maximumSquaredDisplacement, skin);
 }
 
-void virtualParticleCoupling::reset() noexcept
-{
-    ownerOffsets_.clear();
-    std::vector<VirtualParticleMotion>{}.swap(motion_);
-    ownerLoads_.host().clear();
-}
+void VirtualParticleMotion::reset() noexcept { ownerOffsets_.clear(); }
 
-void virtualParticleCoupling::setPrescribedMotionMask(std::vector<unsigned char> mask, std::size_t ownerCount)
-{
-    if (!mask.empty() && mask.size() != ownerCount)
-        throw std::invalid_argument("The prescribed LS motion mask must match the LS particle count.");
-    prescribedMotionMask_ = std::move(mask);
-}
-
-bool virtualParticleCoupling::isMotionPrescribed(int ownerIndex) const noexcept
-{
-    const auto index = static_cast<std::size_t>(ownerIndex);
-    return index < prescribedMotionMask_.size() && prescribedMotionMask_[index] != 0;
-}
-
-double virtualParticleCoupling::deviceMemoryGB() const noexcept
-{
-    double memory = ownerLoads_.deviceMemoryGB();
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    memory += static_cast<double>(devicePrescribedMotionCount_) / (1024.0 * 1024.0 * 1024.0);
-#endif
-    return memory;
-}
-
-void virtualParticleCoupling::initialize(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity)
+void VirtualParticleMotion::initialize(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles)
 {
     auto& virtualParticleHost = virtualParticles.host();
     const auto& LSParticleHost = LSParticles.host();
@@ -651,170 +614,116 @@ void virtualParticleCoupling::initialize(virtualParticleContainer& virtualPartic
     }
     std::partial_sum(ownerOffsets_.begin(), ownerOffsets_.end(), ownerOffsets_.begin());
 
-    std::vector<VirtualParticleMotion>{}.swap(motion_);
-    ownerLoads_.host().assign(LSParticleHost.size(), {});
-    prepareKinematics(virtualParticles, LSParticles, gravity, 0);
-    resetKinematicsReference(virtualParticles, LSParticles);
+    prepareKinematics(virtualParticles, LSParticles, 0, 0.0);
 }
 
-void virtualParticleCoupling::accumulateKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, math::Real timeStep)
+void VirtualParticleMotion::accumulateVelocity(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, bool firstStep)
 {
-    auto& virtualParticleHost = virtualParticles.host();
-    const auto& LSParticleHost = LSParticles.host();
-    if (motion_.size() != virtualParticleHost.size())
-        motion_.assign(virtualParticleHost.size(), {});
-    const int virtualParticleCount = static_cast<int>(virtualParticleHost.size());
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (virtualParticleCount >= cpu::parallelParticleThreshold)
-#endif
-    for (int virtualParticleIndex = 0; virtualParticleIndex < virtualParticleCount; ++virtualParticleIndex)
-    {
-        virtualParticle& value = virtualParticleHost[virtualParticleIndex];
-        const int ownerIndex = value.ownerLSParticleIndex();
-        const LSParticle& owner = LSParticleHost[ownerIndex];
-        auto& motion = motion_[virtualParticleIndex];
-        const bool prescribed = isMotionPrescribed(ownerIndex);
-        if ((prescribed || owner.inverseMass() <= 0.0) && timeStep > 0.0)
-        {
-            Vec3& previousVelocity = value.*virtualParticle::previousKinematicsVelocityField::member;
-            execution::accumulatePrescribedSPHKinematics(
-                motion.velocitySum_, motion.accelerationSum_, previousVelocity, boundaryVelocity(value, owner), timeStep);
-            continue;
-        }
-        accumulateBoundaryMotion(motion.velocitySum_, motion.accelerationSum_, value, owner, gravity, prescribed);
-    }
-}
-
-void virtualParticleCoupling::resetKinematicsReference(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles)
-{
+    auto& walls = virtualParticles.host();
     const auto& owners = LSParticles.host();
-    for (virtualParticle& wallParticle : virtualParticles.host())
+    const int count = static_cast<int>(walls.size());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (count >= cpu::parallelParticleThreshold)
+#endif
+    for (int index = 0; index < count; ++index)
     {
-        const LSParticle& owner = owners[wallParticle.ownerLSParticleIndex()];
-        wallParticle.*virtualParticle::previousKinematicsVelocityField::member = boundaryVelocity(wallParticle, owner);
+        auto& wall = walls[index];
+        const auto& owner = owners[wall.ownerLSParticleIndex()];
+        const Vec3 arm = math::rotateUnit(owner.orientation(), wall.localPosition());
+        const Vec3 pointVelocity = execution::calculateVirtualParticleVelocity(owner.velocity(), owner.angularVelocity(), arm);
+        if (firstStep)
+            wall.setAcousticStartVelocity(pointVelocity);
+        wall.setVelocity(firstStep ? pointVelocity : wall.velocity() + pointVelocity);
     }
 }
 
-void virtualParticleCoupling::prepareKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int completedDEMSteps)
+void VirtualParticleMotion::prepareKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles,
+                                                int completedDEMSteps, math::Real intervalDuration)
 {
     if (completedDEMSteps < 0)
-    {
-        throw std::invalid_argument("The number of completed DEM steps for virtual-particle kinematics must be non-negative.");
-    }
-    auto& virtualParticleHost = virtualParticles.host();
-    const auto& LSParticleHost = LSParticles.host();
-    if (completedDEMSteps > 0 && motion_.size() != virtualParticleHost.size())
-        throw std::logic_error("Virtual-particle kinematics must be collected before averaging.");
-    const int virtualParticleCount = static_cast<int>(virtualParticleHost.size());
-    const math::Real inverseCompletedDEMSteps = completedDEMSteps > 0 ? 1.0 / math::Real(completedDEMSteps) : 0.0;
+        throw std::invalid_argument("The completed DEM step count for virtual-particle kinematics must be nonnegative.");
+    auto& walls = virtualParticles.host();
+    if (walls.empty())
+        return;
+    const auto& owners = LSParticles.host();
+    const bool hasSamples = completedDEMSteps > 0;
+    if (hasSamples && (!math::isFinite(intervalDuration) || intervalDuration <= 0.0))
+        throw std::logic_error("Completed boundary motion requires a positive finite duration.");
+    const int count = static_cast<int>(walls.size());
+    const math::Real inverseSteps = hasSamples ? 1.0 / math::Real(completedDEMSteps) : 0.0;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (virtualParticleCount >= cpu::parallelParticleThreshold)
+#pragma omp parallel for schedule(static) if (count >= cpu::parallelParticleThreshold)
 #endif
-    for (int virtualParticleIndex = 0; virtualParticleIndex < virtualParticleCount; ++virtualParticleIndex)
+    for (int index = 0; index < count; ++index)
     {
-        virtualParticle& value = virtualParticleHost[virtualParticleIndex];
-        const LSParticle& owner = LSParticleHost[value.ownerLSParticleIndex()];
-        Vec3 position;
-        Vec3 normal;
-        execution::calculateVirtualParticlePositionAndNormal(position, normal, value.localPosition(), value.localNormal(), owner.position(), owner.orientation());
-        value.setPosition(position);
-        value.setNormal(normal);
-        if (completedDEMSteps > 0)
-        {
-            const auto& motion = motion_[virtualParticleIndex];
-            value.setVelocity(inverseCompletedDEMSteps * motion.velocitySum_);
-            value.setAcceleration(inverseCompletedDEMSteps * motion.accelerationSum_);
-        }
-        else
-        {
-            Vec3 velocity = Vec3::zero();
-            Vec3 acceleration = Vec3::zero();
-            accumulateBoundaryMotion(velocity, acceleration, value, owner, gravity, isMotionPrescribed(value.ownerLSParticleIndex()));
-            value.setVelocity(velocity);
-            value.setAcceleration(acceleration);
-        }
+        auto& wall = walls[index];
+        const int ownerIndex = wall.ownerLSParticleIndex();
+        const auto& owner = owners[ownerIndex];
+        const Vec3 arm = math::rotateUnit(owner.orientation(), wall.localPosition());
+        wall.setPosition(owner.position() + arm);
+        wall.setNormal(math::rotateUnit(owner.orientation(), wall.localNormal()));
+        const Vec3 endVelocity = execution::calculateVirtualParticleVelocity(owner.velocity(), owner.angularVelocity(), arm);
+        wall.setVelocity(hasSamples ? inverseSteps * wall.velocity() : endVelocity);
+        wall.setAcceleration(hasSamples ? (endVelocity - wall.acousticStartVelocity()) / intervalDuration : Vec3::zero());
     }
 }
 
-void virtualParticleCoupling::collectForceAndTorque(const virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles)
+void VirtualParticleMotion::collectForceAndTorque(const virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles,
+                                                 FluidForceAndTorqueContainer& hydraulicLoads) const
 {
     const auto& virtualParticleHost = virtualParticles.host();
     const auto& LSParticleHost = LSParticles.host();
-    auto& ownerLoads = ownerLoads_.host();
+    auto& ownerLoads = hydraulicLoads.host();
+    ownerLoads.resize(LSParticleHost.size());
     const int ownerCount = static_cast<int>(ownerLoads.size());
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (ownerCount > 1 && static_cast<int>(virtualParticleHost.size()) >= cpu::parallelParticleThreshold)
 #endif
     for (int ownerIndex = 0; ownerIndex < ownerCount; ++ownerIndex)
     {
-        Wrench hydraulic;
+        ForceAndTorque hydraulic;
         for (int offset = ownerOffsets_[ownerIndex]; offset < ownerOffsets_[ownerIndex + 1]; ++offset)
         {
             const virtualParticle& value = virtualParticleHost[offset];
             hydraulic.force_ += value.force();
             hydraulic.torque_ += math::cross(value.position() - LSParticleHost[ownerIndex].position(), value.force());
         }
-        ownerLoads[ownerIndex].hydraulic_ = hydraulic;
+        ownerLoads[ownerIndex].value_ = hydraulic;
     }
 }
 
-void virtualParticleCoupling::composeLoads(LSParticleContainer& LSParticles, bool captureBase)
+void composeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
+                     AppliedLoadContainer& appliedLoads)
 {
-    auto& ownerLoads = ownerLoads_.host();
-    const int ownerCount = static_cast<int>(ownerLoads.size());
-    auto& LSParticleHost = LSParticles.host();
+    const auto& owners = particles.host();
+    const auto& hydraulic = hydraulicLoads.host();
+    if (hydraulic.size() != owners.size())
+        throw std::logic_error("The fluid force and torque buffer must match the LS particle count.");
+    auto& applied = appliedLoads.host();
+    applied.resize(owners.size());
+
+    const int count = static_cast<int>(owners.size());
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (ownerCount >= cpu::parallelParticleThreshold)
+#pragma omp parallel for schedule(static) if (count >= cpu::parallelParticleThreshold)
 #endif
-    for (int ownerIndex = 0; ownerIndex < ownerCount; ++ownerIndex)
+    for (int index = 0; index < count; ++index)
     {
-        auto& owner = LSParticleHost[ownerIndex];
-        auto& load = ownerLoads[ownerIndex];
-        if (captureBase)
-            load.base_ = {owner.force(), owner.torque()};
-        owner.setForce(load.base_.force_ + load.hydraulic_.force_);
-        owner.setTorque(load.base_.torque_ + load.hydraulic_.torque_);
-    }
-}
-
-void virtualParticleCoupling::clearKinematics() noexcept
-{
-    for (auto& motion : motion_)
-    {
-        motion.velocitySum_ = Vec3::zero();
-        motion.accelerationSum_ = Vec3::zero();
+        const auto& owner = owners[index];
+        const auto& load = hydraulic[index].value_;
+        applied[index] = {owner.force() + load.force_, owner.torque() + load.torque_};
     }
 }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
 
-void virtualParticleCoupling::uploadPrescribedMotionMask(cudaStream_t stream)
+void VirtualParticleMotion::prepareDeviceKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles,
+                                                      int completedDEMSteps, math::Real intervalDuration, cudaStream_t stream)
 {
-    const std::size_t count = prescribedMotionMask_.size();
-    if (devicePrescribedMotionCount_ != count)
-    {
-        devicePrescribedMotionMask_.allocate(count);
-        devicePrescribedMotionCount_ = count;
-    }
-    if (count > 0)
-        host_device_detail::checkCuda(cudaMemcpyAsync(devicePrescribedMotionMask_.data(), prescribedMotionMask_.data(), count, cudaMemcpyHostToDevice, stream),
-                                      "cudaMemcpyAsync");
-}
-
-void virtualParticleCoupling::prepareDeviceKinematics(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, const Vec3& gravity, int completedDEMSteps, cudaStream_t stream)
-{
-    prepareKinematics(virtualParticles, LSParticles, gravity, completedDEMSteps);
+    prepareKinematics(virtualParticles, LSParticles, completedDEMSteps, intervalDuration);
     virtualParticles.copyHostFieldToDeviceAsync<pointMass::positionField>(stream);
     virtualParticles.copyHostFieldToDeviceAsync<virtualParticle::normalField>(stream);
     virtualParticles.copyHostFieldToDeviceAsync<pointMass::velocityField>(stream);
     virtualParticles.copyHostFieldToDeviceAsync<virtualParticle::accelerationField>(stream);
-}
-
-void virtualParticleCoupling::copyForceAndTorqueFromDevice(virtualParticleContainer& virtualParticles, const LSParticleContainer& LSParticles, cudaStream_t stream)
-{
-    if (virtualParticles.deviceSize() > 0)
-        virtualParticles.copyDeviceFieldToHost<pointMass::forceField>(stream);
-    collectForceAndTorque(virtualParticles, LSParticles);
 }
 
 #endif

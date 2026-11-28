@@ -660,14 +660,11 @@ void testMaterialDensityValidation()
     require(!value.isValid(), "Rejecting zero density must not make the material valid.");
 }
 
-void testRotatingFixedWallAcceleration()
+void testRotatingWallPointVelocity()
 {
-    math::Vec3 velocity = math::Vec3::zero();
-    math::Vec3 acceleration = math::Vec3::zero();
-    execution::accumulateVirtualParticleVelocityAndAcceleration(velocity, acceleration, math::Vec3::unitX(), math::Quaternion::identity(), math::Vec3::zero(), {0.0, 0.0, 2.0});
-    require(nearlyEqual(velocity.x, 0.0) && nearlyEqual(velocity.y, 2.0) && nearlyEqual(velocity.z, 0.0), "A rotating fixed wall must provide the virtual-particle tangential velocity.");
-    require(nearlyEqual(acceleration.x, -4.0) && nearlyEqual(acceleration.y, 0.0) && nearlyEqual(acceleration.z, 0.0),
-            "A rotating fixed wall must provide the virtual-particle centripetal acceleration.");
+    const auto velocity = execution::calculateVirtualParticleVelocity({1.0, 0.0, 0.0}, {0.0, 0.0, 2.0}, math::Vec3::unitX());
+    require(nearlyEqual(velocity.x, 1.0) && nearlyEqual(velocity.y, 2.0) && nearlyEqual(velocity.z, 0.0),
+            "A rotating wall point must combine translational and tangential velocity.");
 }
 
 void testSystemSPHProperties()
@@ -804,7 +801,7 @@ int main()
         testBondCrossSectionArea();
         testModeICompressionDoesNotDamageBond();
         testMaterialDensityValidation();
-        testRotatingFixedWallAcceleration();
+        testRotatingWallPointVelocity();
         testSystemSPHProperties();
         testSPHWallReaction(executionMode::CPU);
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA

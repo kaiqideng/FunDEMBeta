@@ -122,6 +122,8 @@ public:
     void updatePositionAndOrientation(Real timeStep) noexcept;
     /** Advances linear and angular velocity from accumulated loads. */
     void updateVelocityAndAngularVelocity(const Vec3& gravity, Real timeStep) noexcept;
+    /** Advances linear and angular velocity from the supplied world force and torque. */
+    void updateVelocityAndAngularVelocity(const Vec3& force, const Vec3& torque, const Vec3& gravity, Real timeStep) noexcept;
 
     struct orientationField;
     struct angularVelocityField;

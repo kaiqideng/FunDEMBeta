@@ -5,6 +5,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -164,6 +165,20 @@ void verifyCurrentStateObservation(const std::filesystem::path& outputDirectory)
     requireEqual(interactingReference, interactingObserved, "Observed interacting SPH particles ended at a different current state.");
 }
 
+void verifyLargeOutputInterval(const std::filesystem::path& outputDirectory)
+{
+    SPHDEM simulation;
+    configure(simulation);
+    simulation.setVTUOutputEnabled(false);
+    simulation.setOutputDirectory((outputDirectory / "large-interval").string());
+    simulation.step();
+    simulation.setOutputStepInterval(std::numeric_limits<int>::max());
+    simulation.solve(2);
+    if (simulation.stepCount() != 3 || simulation.outputFrameCount() != 1 ||
+        simulation.stepsUntilSynchronized() != 0)
+        throw std::runtime_error("A distant scheduled output changed the solve's step or frame count.");
+}
+
 } // namespace
 
 int main()
@@ -187,6 +202,7 @@ int main()
         manualOutput.setOutputDirectory((outputDirectory / "manual").string());
 
         verifyCurrentStateObservation(outputDirectory);
+        verifyLargeOutputInterval(outputDirectory);
 
         for (int remaining = 25; remaining > 0; remaining -= 3)
             scheduled.solve(remaining < 3 ? remaining : 3);

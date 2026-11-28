@@ -194,9 +194,7 @@ void SPHDEM::restoreContinuationState(const SPHContinuationState& value)
             !math::isFinite(particle.pressure()) || !math::isFinite(particle.densityRate()) || !math::isFinite(particle.priorForce()))
             throw std::invalid_argument("The saved SPH State contains invalid physical particle data.");
     fluid_.particles_.host() = value.particles;
-    outputSnapshot_ = {};
-    stepState_.resetProgress();
-    invalidateSPHNeighborhood();
+    SPHDEM::invalidateDeferredState();
     initialSPHStateRestored_ = true;
 }
 
@@ -217,7 +215,7 @@ std::vector<int> SPHDEM::removeLSParticles(const std::vector<int>& indices)
                                      return false;
                                  }),
                   virtualParticleHost.end());
-    virtualParticleCoupling_.reset();
+    boundaryMotion_.reset();
     return map;
 }
 
@@ -389,27 +387,17 @@ void SPHDEM::setSPHSoundSpeed(Real value)
 
 void SPHDEM::invalidateDeferredState() noexcept
 {
-    invalidateSPHNeighborhood();
+    neighborhood_.invalidate();
     outputSnapshot_ = {};
-    stepState_.resetProgress();
+    stepState_ = {};
 }
 
 void SPHDEM::commitDeferredStateForMutation()
 {
     if (outputSnapshot_.use_ == SnapshotUse::None)
         captureSPHState(gpuStream(), SnapshotUse::Retained);
-    // Keep the synchronized host endpoint as the authoritative mutation state.
-    outputSnapshot_ = {};
-    invalidateSPHNeighborhood();
-    stepState_.resetProgress();
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    if (mode() != executionMode::CPU)
-    {
-        fluid_.particles_.copyHostToDeviceAsync(gpuStream());
-        virtualParticles_.copyHostToDeviceAsync(gpuStream());
-        host_device_detail::synchronize(gpuStream());
-    }
-#endif
+    // The edited host state is uploaded by the next device initialization.
+    SPHDEM::invalidateDeferredState();
 }
 
 void SPHDEM::initializeRuntimeState()
@@ -422,28 +410,32 @@ void SPHDEM::initializeRuntimeState()
             initializeSPH(cpu::mode{});
         else
         {
-            initializeLSParticleDevice(gpuStream());
-            initializeSPHDevice(gpuStream());
-            virtualParticles_.copyDeviceToHost(gpuStream());
-            // One infrequent runtime refresh uses the host reduction for every
-            // backend. Integration and ordinary device force assembly are unchanged.
-            virtualParticleCoupling_.initialize(virtualParticles_, LSParticles(), gravity());
-            virtualParticleCoupling_.collectForceAndTorque(virtualParticles_, LSParticles());
-        }
-        assembleForceAndTorque(0.0, cpu::mode{});
-        virtualParticleCoupling_.resetKinematicsReference(virtualParticles_, LSParticles());
-        if (mode() != executionMode::CPU)
-        {
-            initializeLSParticleDevice(gpuStream());
             if (mode() == executionMode::GPU)
-            {
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-                auto& loads = virtualParticleCoupling_.ownerLoads();
-                loads.copyHostFieldToDeviceAsync<LSBoundaryLoads::baseField>(gpuStream());
-                cuda::launchResetVirtualParticleKinematicsReference(virtualParticles_, LSParticles(), gpuStream());
-#endif
-            }
+                initializeLSParticleDevice(gpuStream());
+            initializeSPH(gpu::mode{}, gpuStream());
         }
+
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        if (mode() == executionMode::GPU)
+        {
+            // Re-evaluate current Contact/Bond loads on the host with history frozen.
+            cpu::clearForceAndTorque(mutableLSParticles());
+            calculateLSParticleForceAndTorque(0.0, cpu::mode{});
+            auto& particles = mutableLSParticles();
+            const auto stream = gpuStream();
+            particles.copyHostFieldToDeviceAsync<rigidBody::positionField>(stream);
+            particles.copyHostFieldToDeviceAsync<rigidBody::orientationField>(stream);
+            particles.copyHostFieldToDeviceAsync<rigidBody::velocityField>(stream);
+            particles.copyHostFieldToDeviceAsync<rigidBody::angularVelocityField>(stream);
+            particles.copyHostFieldToDeviceAsync<rigidBody::forceField>(stream);
+            particles.copyHostFieldToDeviceAsync<rigidBody::torqueField>(stream);
+            mutableLSParticleInteractions().refreshLevelSetDevice(particles, stream);
+            applyLSParticleLoads(gpu::mode{}, stream);
+            host_device_detail::synchronize(stream);
+        }
+        else
+#endif
+            assembleForceAndTorque(0.0, cpu::mode{});
     }
     catch (...)
     {
@@ -502,30 +494,34 @@ void SPHDEM::initialize(cpu::mode)
     validateContactMaterials();
     initializeSPH(cpu::mode{});
     assembleForceAndTorque(0.0, cpu::mode{});
-    virtualParticleCoupling_.resetKinematicsReference(virtualParticles_, LSParticles());
 }
 
 void SPHDEM::initialize(gpu::mode, cudaStream_t stream)
 {
     initializeLSParticleDevice(stream);
-    initializeSPHDevice(stream);
+    initializeSPH(gpu::mode{}, stream);
     assembleForceAndTorque(0.0, gpu::mode{}, stream);
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    cuda::launchResetVirtualParticleKinematicsReference(virtualParticles_, LSParticles(), stream);
-#endif
 }
 
 void SPHDEM::initialize(hybrid::mode, cudaStream_t stream)
 {
     validateContactMaterials();
-    initializeSPHDevice(stream);
+    initializeSPH(gpu::mode{}, stream);
     assembleForceAndTorque(0.0, cpu::mode{});
-    virtualParticleCoupling_.resetKinematicsReference(virtualParticles_, LSParticles());
 }
 
-void SPHDEM::advanceCPU(Real timeStep) { advanceHostParticles(timeStep); }
+void SPHDEM::advanceCPU(Real timeStep) { advanceSolidStep<true>(timeStep, nullptr); }
 
-void SPHDEM::advanceHybrid(Real timeStep) { advanceHostParticles(timeStep); }
+void SPHDEM::advanceHybrid(Real timeStep) { advanceSolidStep<true>(timeStep, gpuStream()); }
+
+void SPHDEM::advanceGPU(Real timeStep)
+{
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    advanceSolidStep<false>(timeStep, gpuStream());
+#else
+    (void)timeStep;
+#endif
+}
 
 void SPHDEM::requireCompletedSPHStep() const
 {
@@ -533,54 +529,51 @@ void SPHDEM::requireCompletedSPHStep() const
         throw std::logic_error("The SPH step is incomplete. After a step fails, create a new solver from a valid state.");
 }
 
-void SPHDEM::advanceHostParticles(Real timeStep)
+template <bool Host>
+void SPHDEM::advanceSolidStep(Real timeStep, cudaStream_t stream)
 {
     requireCompletedSPHStep();
     stepInProgress_ = true;
     restoreSPHState();
-    beforeLSParticleDrift(cpu::mode{});
-    beginSPHInterval(gpuStream());
-    // Accumulate left-endpoint kinematics with the new hydraulic load installed.
-    if (!SPHBoundaryStatic_)
-        virtualParticleCoupling_.accumulateKinematics(virtualParticles_, LSParticles(), gravity(), timeStep);
-    const Real halfTimeStep = 0.5 * timeStep;
-    cpu::integrateVelocity(mutableLSParticles(), gravity(), halfTimeStep);
-    cpu::integratePosition(mutableLSParticles(), timeStep);
-    assembleForceAndTorque(timeStep, cpu::mode{});
-    cpu::integrateVelocity(mutableLSParticles(), gravity(), halfTimeStep);
-    ++stepState_.completedDEMSteps_;
-    stepInProgress_ = false;
-}
-
-void SPHDEM::advanceGPU(Real timeStep)
-{
+    if constexpr (Host)
+        beforeLSParticleDrift(cpu::mode{});
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    const cudaStream_t stream = gpuStream();
-    const Real halfTimeStep = 0.5 * timeStep;
-    requireCompletedSPHStep();
-    stepInProgress_ = true;
-    restoreSPHState();
-    beforeLSParticleDrift(gpu::mode{}, stream);
+    else
+        beforeLSParticleDrift(gpu::mode{}, stream);
+#endif
+
     beginSPHInterval(stream);
-    if (!SPHBoundaryStatic_)
-        cuda::launchAccumulateVirtualParticleKinematics(virtualParticles_, LSParticles(), gravity(), timeStep, stream,
-                                                       virtualParticleCoupling_.devicePrescribedMotionMask());
-    cuda::launchVelocityAndAngularVelocityIntegration(mutableLSParticles(), gravity(), halfTimeStep, stream);
-    cuda::launchPositionAndOrientationIntegration(mutableLSParticles(), timeStep, stream);
-    assembleForceAndTorque(timeStep, gpu::mode{}, stream);
-    cuda::launchVelocityAndAngularVelocityIntegration(mutableLSParticles(), gravity(), halfTimeStep, stream);
+    const bool firstStep = stepState_.completedDEMSteps_ == 0;
+    const Real halfTimeStep = 0.5 * timeStep;
+    if constexpr (Host)
+    {
+        if (!SPHBoundaryStatic_)
+            boundaryMotion_.accumulateVelocity(virtualParticles_, LSParticles(), firstStep);
+        kickSolid(halfTimeStep, cpu::mode{});
+        cpu::integratePosition(mutableLSParticles(), timeStep);
+        assembleForceAndTorque(timeStep, cpu::mode{});
+        kickSolid(halfTimeStep, cpu::mode{});
+    }
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    else
+    {
+        if (!SPHBoundaryStatic_)
+            cuda::launchAccumulateVirtualParticleVelocity(virtualParticles_, LSParticles(), firstStep, stream);
+        kickSolid(halfTimeStep, gpu::mode{}, stream);
+        cuda::launchPositionAndOrientationIntegration(mutableLSParticles(), timeStep, stream);
+        assembleForceAndTorque(timeStep, gpu::mode{}, stream);
+        kickSolid(halfTimeStep, gpu::mode{}, stream);
+    }
+#endif
     ++stepState_.completedDEMSteps_;
     stepInProgress_ = false;
-#else
-    (void)timeStep;
-#endif
 }
 
 void SPHDEM::assembleForceAndTorque(Real historyTimeStep, cpu::mode)
 {
     cpu::clearForceAndTorque(mutableLSParticles());
     calculateLSParticleForceAndTorque(historyTimeStep, cpu::mode{});
-    applyLSParticleLoads(cpu::mode{}, true);
+    applyLSParticleLoads(cpu::mode{});
 }
 
 void SPHDEM::assembleForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_t stream)
@@ -593,42 +586,60 @@ void SPHDEM::assembleForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_
         host_device_detail::checkCuda(cudaMemsetAsync(mutableLSParticles().device<rigidBody::torqueField>(), 0, particleCount * sizeof(Vec3), stream), "cudaMemsetAsync LSParticle torque");
     }
     calculateLSParticleForceAndTorque(historyTimeStep, gpu::mode{}, stream);
-    applyLSParticleLoads(gpu::mode{}, stream, true);
+    applyLSParticleLoads(gpu::mode{}, stream);
 #else
     (void)historyTimeStep;
     (void)stream;
 #endif
 }
 
-void SPHDEM::applyLSParticleLoads(cpu::mode, bool captureBase)
+void SPHDEM::applyLSParticleLoads(cpu::mode)
 {
-    virtualParticleCoupling_.composeLoads(mutableLSParticles(), captureBase);
-    addLSParticleExternalForceAndTorque(mutableLSParticles().host());
-    finalizeLSParticleLoads(cpu::mode{});
+    composeSPHLoads(LSParticles(), hydraulicLoads_, appliedLoads_);
+    applySolidLoadControls(LSParticles().host(), appliedLoads_.host());
+}
+
+void SPHDEM::kickSolid(Real halfTimeStep, cpu::mode)
+{
+    auto& particles = mutableLSParticles().host();
+    const auto& loads = appliedLoads_.host();
+    const int count = static_cast<int>(particles.size());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (count >= cpu::parallelParticleThreshold)
+#endif
+    for (int index = 0; index < count; ++index)
+        particles[index].updateVelocityAndAngularVelocity(loads[index].force_, loads[index].torque_, gravity(), halfTimeStep);
 }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-void SPHDEM::applyLSParticleLoads(gpu::mode, cudaStream_t stream, bool captureBase)
+void SPHDEM::applyLSParticleLoads(gpu::mode, cudaStream_t stream)
 {
-    cuda::launchComposeSPHLoads(mutableLSParticles(), virtualParticleCoupling_.ownerLoads(), stream, captureBase);
-    addLSParticleExternalForceAndTorque(deviceFields(mutableLSParticles()), stream);
-    finalizeLSParticleLoads(gpu::mode{}, stream);
+    cuda::launchComposeSPHLoads(LSParticles(), hydraulicLoads_, appliedLoads_, stream);
+    auto view = deviceFields(mutableLSParticles());
+    view.force_ = appliedLoads_.device<ForceAndTorque::forceField>();
+    view.torque_ = appliedLoads_.device<ForceAndTorque::torqueField>();
+    applySolidLoadControls(view, stream);
+}
+
+void SPHDEM::kickSolid(Real halfTimeStep, gpu::mode, cudaStream_t stream)
+{
+    auto view = cuda::detail::makeIntegrationDeviceView(mutableLSParticles());
+    view.force_ = appliedLoads_.device<ForceAndTorque::forceField>();
+    view.torque_ = appliedLoads_.device<ForceAndTorque::torqueField>();
+    cuda::detail::launchVelocityAndAngularVelocityIntegration(view, gravity(), halfTimeStep, static_cast<int>(LSParticles().deviceSize()), stream);
 }
 #endif
 
 void SPHDEM::initializeSPHState()
 {
-    const int SPHParticleCount = static_cast<int>(fluid_.particles_.hostSize());
-    const auto LSOwnerCount = LSParticles().hostSize();
-    const int LSParticleCount = static_cast<int>(LSOwnerCount);
-    virtualParticleCoupling_.setPrescribedMotionMask(prescribedLSMotionMask(), LSOwnerCount);
+    const bool hasFluid = fluid_.particles_.hostSize() > 0;
+    const int LSParticleCount = static_cast<int>(LSParticles().hostSize());
     SPHBoundaryStatic_ =
         !SPHBoundaryMotionExpected_ && std::all_of(LSParticles().host().begin(),
                                                    LSParticles().host().end(),
                                                    [](const LSParticle& value) { return value.inverseMass() == 0.0 && value.velocity() == Vec3::zero() && value.angularVelocity() == Vec3::zero(); });
     outputSnapshot_ = {};
-    stepState_.resetProgress();
-    stepState_.neighborSearchRadius_ = 2.0 * fluid_.properties_.smoothingLength_;
+    stepState_ = {};
     auto& particleHost = fluid_.particles_.host();
     if (!initialSPHStateRestored_)
     {
@@ -638,7 +649,7 @@ void SPHDEM::initializeSPHState()
         cpu::initializeSPHParticles(fluid_.particles_, fluid_.properties_.referenceDensity_, fluid_.properties_.soundSpeed_);
     }
 
-    if (SPHParticleCount > 0)
+    if (hasFluid)
     {
         for (const LSParticle& boundary : LSParticles().host())
         {
@@ -668,7 +679,7 @@ void SPHDEM::initializeSPHState()
     }
     if (mode() == executionMode::GPU)
     {
-        virtualParticleCoupling_.reset();
+        boundaryMotion_.reset();
         // Refresh retained host poses before evaluating world-space boundary quadrature.
         for (virtualParticle& wallParticle : virtualParticleHost)
         {
@@ -682,25 +693,26 @@ void SPHDEM::initializeSPHState()
     }
     else
     {
-        virtualParticleCoupling_.initialize(virtualParticles_, LSParticles(), gravity());
+        boundaryMotion_.initialize(virtualParticles_, LSParticles());
     }
     updateSPHBoundary(true, cpu::mode{});
+    const Real smoothingLength = fluid_.properties_.smoothingLength_;
+    stepState_.neighborSearchRadius_ = smoothingLength > math::defaultTolerance ? 2.0 * smoothingLength
+                                                                               : math::norm(maximumBoundary() - minimumBoundary());
 }
 
 void SPHDEM::initializeSPH(cpu::mode)
 {
     initializeSPHState();
-    const Real supportRadius = fluid_.properties_.smoothingLength_ > math::defaultTolerance ? 2.0 * fluid_.properties_.smoothingLength_ : math::norm(maximumBoundary() - minimumBoundary());
+    const Real supportRadius = stepState_.neighborSearchRadius_;
     const Vec3 boundaryPadding{supportRadius, supportRadius, supportRadius};
     const auto parameters = fluid_.properties_.interactionParameters(gravity(), SPHPeriodicDomain_);
 
-    stepState_.neighborSearchRadius_ = supportRadius;
     neighborhood_.buildHost(fluid_.particles_, virtualParticles_, minimumBoundary() - boundaryPadding, maximumBoundary() + boundaryPadding, supportRadius, supportRadius, SPHPeriodicDomain_);
     cpu::updateSPHPriorForceAndBoundaryForce(neighborhood_, fluid_.particles_, virtualParticles_, parameters);
     cpu::updateSPHPressureForceAndBoundaryForce(neighborhood_, fluid_.particles_, virtualParticles_, parameters);
-    updateSPHAcousticTimeStep(cpu::mode{});
-    updateSPHAdvectionTimeStep();
-    virtualParticleCoupling_.collectForceAndTorque(virtualParticles_, LSParticles());
+    updateSPHTimeSteps(cpu::mode{}, true);
+    boundaryMotion_.collectForceAndTorque(virtualParticles_, LSParticles(), hydraulicLoads_);
     initialSPHStateRestored_ = false;
 }
 
@@ -709,6 +721,43 @@ void SPHDEM::beginSPHInterval(cudaStream_t stream)
     if (stepState_.couplingActive())
         return;
 
+    const int steps = planSPHInterval(stream);
+    const Real interval = steps * timeStep();
+    if (!SPHBoundaryStatic_)
+    {
+        const Real duration = stepState_.completedDuration(timeStep());
+        if (mode() == executionMode::CPU)
+            boundaryMotion_.prepareKinematics(virtualParticles_, LSParticles(), stepState_.completedDEMSteps_, duration);
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        else if (LSParticles().usesDevice())
+            cuda::launchPrepareVirtualParticleKinematics(virtualParticles_, LSParticles(), stepState_.completedDEMSteps_, duration, stream);
+        else
+            boundaryMotion_.prepareDeviceKinematics(virtualParticles_, LSParticles(), stepState_.completedDEMSteps_, duration, stream);
+#endif
+    }
+    if (mode() == executionMode::CPU)
+    {
+        advanceSPH<true>(interval);
+        boundaryMotion_.collectForceAndTorque(virtualParticles_, LSParticles(), hydraulicLoads_);
+    }
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    else
+    {
+        advanceSPH<false>(interval, stream);
+        collectHydraulicLoads(gpu::mode{}, stream);
+    }
+
+    if (mode() == executionMode::GPU)
+        applyLSParticleLoads(gpu::mode{}, stream);
+    else
+#endif
+        applyLSParticleLoads(cpu::mode{});
+    stepState_.couplingDEMSteps_ = steps;
+    stepState_.completedDEMSteps_ = 0;
+}
+
+int SPHDEM::planSPHInterval(cudaStream_t stream)
+{
     const auto previousCount = fluid_.particles_.hostSize();
     const int plannedSteps = std::min(stepState_.acoustic_.interval_, synchronizationBound());
     const int steps = prepareSPHSources(time(), plannedSteps);
@@ -734,21 +783,7 @@ void SPHDEM::beginSPHInterval(cudaStream_t stream)
         (void)stream;
 #endif
     }
-    const Real interval = steps * timeStep();
-    if (mode() == executionMode::CPU)
-        advanceCouplingInterval(interval, cpu::mode{});
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    else
-        advanceDeviceCouplingInterval(interval, stream);
-
-    // Reapply external loads to the refreshed physical load before the first kick.
-    if (mode() == executionMode::GPU)
-        applyLSParticleLoads(gpu::mode{}, stream, false);
-    else
-#endif
-        applyLSParticleLoads(cpu::mode{}, false);
-    stepState_.couplingDEMSteps_ = steps;
-    stepState_.completedDEMSteps_ = 0;
+    return steps;
 }
 
 void SPHDEM::beginOutputSnapshot()
@@ -775,16 +810,32 @@ void SPHDEM::captureSPHState(cudaStream_t stream, SnapshotUse use)
     requireCompletedSPHStep();
     if (stepState_.couplingActive())
         throw std::logic_error("SPH state is available at a synchronized acoustic endpoint.");
+    // Fresh and pending-mutation states own their visible loads on the host.
+    if (!initialized())
+        return;
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
     if (mode() != executionMode::CPU)
     {
-        LSDEM::copySystemDeviceToHost(stream);
         fluid_.particles_.copyDeviceToHostAsync(stream);
         if (mode() == executionMode::GPU)
+        {
+            auto& solids = mutableLSParticles();
+            const auto& loads = appliedLoads_;
+            solids.copyDeviceToHostAsync(stream, [&](auto field, const auto* values)
+            {
+                if constexpr (std::is_same_v<decltype(field), rigidBody::forceField>)
+                    return loads.device<ForceAndTorque::forceField>();
+                else if constexpr (std::is_same_v<decltype(field), rigidBody::torqueField>)
+                    return loads.device<ForceAndTorque::torqueField>();
+                else
+                    return values;
+            });
+            mutableLSParticleInteractions().copyDeviceToHostAsync(stream);
             virtualParticles_.copyDeviceToHostAsync(stream);
+        }
         else
         {
-            // Hybrid retains wall kinematics and the previous virtual-particle velocity on the host.
+            // Hybrid accumulates the virtual-particle velocities on the host.
             virtualParticles_.copyDeviceFieldToHostAsync<pointMass::forceField>(stream);
             virtualParticles_.copyDeviceFieldToHostAsync<virtualParticle::priorForceField>(stream);
             virtualParticles_.copyDeviceFieldToHostAsync<virtualParticle::volumeField>(stream);
@@ -796,46 +847,23 @@ void SPHDEM::captureSPHState(cudaStream_t stream, SnapshotUse use)
 #endif
     outputSnapshot_.SPHParticles_ = fluid_.particles_.host();
     outputSnapshot_.virtualParticles_ = virtualParticles_.host();
+    if (mode() != executionMode::GPU)
+        swapHostSolidLoads();
     outputSnapshot_.use_ = use;
 
     // Prescribed fields must match the reversible current-time host view.
     applySPHParticleConstraints(time(), false, cpu::mode{});
-    if (!SPHBoundaryStatic_ && mode() != executionMode::GPU)
-        virtualParticleCoupling_.prepareKinematics(virtualParticles_, LSParticles(), gravity(), stepState_.completedDEMSteps_);
+    const Real intervalDuration = SPHBoundaryStatic_ ? 0.0 : stepState_.completedDuration(timeStep());
     for (virtualParticle& value : virtualParticles_.host())
     {
         const int ownerIndex = value.ownerLSParticleIndex();
         const LSParticle& owner = LSParticles().host()[ownerIndex];
-        Vec3 position;
-        Vec3 normal;
-        execution::calculateVirtualParticlePositionAndNormal(position, normal, value.localPosition(), value.localNormal(), owner.position(), owner.orientation());
-        value.setPosition(position);
-        value.setNormal(normal);
-        value.setVelocity(execution::calculateVirtualParticleVelocity(owner.velocity(), owner.angularVelocity(), position - owner.position()));
-        if (!SPHBoundaryStatic_ && mode() == executionMode::GPU)
-        {
-            if (stepState_.completedDEMSteps_ > 0)
-                value.setAcceleration(value.acceleration() / Real(stepState_.completedDEMSteps_));
-            else
-            {
-                Vec3 velocity = Vec3::zero();
-                Vec3 acceleration = Vec3::zero();
-                const Real boundaryInverseMass = virtualParticleCoupling_.isMotionPrescribed(ownerIndex) ? 0.0 : owner.inverseMass();
-                execution::accumulateVirtualParticleVelocityAndAcceleration(velocity,
-                                                                            acceleration,
-                                                                            value.localPosition(),
-                                                                            owner.orientation(),
-                                                                            owner.velocity(),
-                                                                            owner.angularVelocity(),
-                                                                            owner.force(),
-                                                                            owner.torque(),
-                                                                            boundaryInverseMass,
-                                                                            owner.inertiaTensor(),
-                                                                            owner.inverseInertiaTensor(),
-                                                                            gravity());
-                value.setAcceleration(acceleration);
-            }
-        }
+        const Vec3 leverArm = math::rotateUnit(owner.orientation(), value.localPosition());
+        value.setPosition(owner.position() + leverArm);
+        value.setNormal(math::rotateUnit(owner.orientation(), value.localNormal()));
+        const auto velocity = execution::calculateVirtualParticleVelocity(owner.velocity(), owner.angularVelocity(), leverArm);
+        value.setVelocity(velocity);
+        value.setAcceleration(intervalDuration > 0.0 ? (velocity - value.acousticStartVelocity()) / intervalDuration : Vec3::zero());
     }
     // Only this reversible Host view follows the visible wall pose. Never
     // invalidate the real search phase or alter device loads from observation.
@@ -851,7 +879,24 @@ void SPHDEM::restoreSPHState() noexcept
 
     fluid_.particles_.host().swap(outputSnapshot_.SPHParticles_);
     virtualParticles_.host().swap(outputSnapshot_.virtualParticles_);
+    if (mode() != executionMode::GPU)
+        swapHostSolidLoads();
     outputSnapshot_.use_ = SnapshotUse::None;
+}
+
+void SPHDEM::swapHostSolidLoads() noexcept
+{
+    auto& solids = mutableLSParticles().host();
+    auto& loads = appliedLoads_.host();
+    for (std::size_t index = 0; index < solids.size(); ++index)
+    {
+        auto& solid = solids[index];
+        auto& load = loads[index];
+        const ForceAndTorque mechanical{solid.force(), solid.torque()};
+        solid.setForce(load.force_);
+        solid.setTorque(load.torque_);
+        load = mechanical;
+    }
 }
 
 void SPHDEM::writeSystemVTU(int frameIndex)
@@ -863,9 +908,12 @@ void SPHDEM::writeSystemVTU(int frameIndex)
 
 double SPHDEM::systemDeviceMemoryGB() const noexcept
 {
-    return LSDEM::systemDeviceMemoryGB() + fluid_.particles_.deviceMemoryGB() + virtualParticles_.deviceMemoryGB() +
-           neighborhood_.deviceMemoryGB() +
-           virtualParticleCoupling_.deviceMemoryGB();
+    double memory = LSDEM::systemDeviceMemoryGB() + fluid_.particles_.deviceMemoryGB() + virtualParticles_.deviceMemoryGB() +
+                    neighborhood_.deviceMemoryGB() + hydraulicLoads_.deviceMemoryGB() + appliedLoads_.deviceMemoryGB();
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    memory += hybridTorqueOrigins_.deviceMemoryGB();
+#endif
+    return memory;
 }
 
 void SPHDEM::prepareSPHAdvectionStep(cpu::mode)
@@ -873,10 +921,9 @@ void SPHDEM::prepareSPHAdvectionStep(cpu::mode)
     const auto boundaryStatistics = SPHBoundaryStatic_ ? BoundaryMotionStatistics{} : cpu::calculateBoundaryMotionStatistics(virtualParticles_);
     updateSPHNeighborSearchRadius(boundaryStatistics);
     const auto parameters = fluid_.properties_.interactionParameters(gravity(), SPHPeriodicDomain_);
-    invalidateSPHNeighborhood();
+    neighborhood_.invalidate();
     ensureSPHNeighborhood(cpu::mode{}, false);
-    cpu::updateSPHFreeSurface(neighborhood_, fluid_.particles_, virtualParticles_, parameters);
-    cpu::reinitializeSPHDensity(neighborhood_, fluid_.particles_, virtualParticles_, parameters);
+    cpu::prepareSPHDensityAndFreeSurface(neighborhood_, fluid_.particles_, virtualParticles_, parameters);
     cpu::updateSPHPriorForceAndBoundaryForce(neighborhood_, fluid_.particles_, virtualParticles_, parameters);
 }
 
@@ -907,34 +954,22 @@ void SPHDEM::ensureSPHNeighborhood(cpu::mode, bool checkBoundary)
 }
 
 template <bool Host>
-void SPHDEM::advanceSPH(Real interval, cudaStream_t stream)
+void SPHDEM::applyFluidConstraints(Real representedTime, bool acceptedStart, cudaStream_t stream)
 {
-    if (fluid_.particles_.hostSize() == 0)
-        return;
-
 #if !defined(FUNDEM_HAS_CUDA) || !FUNDEM_HAS_CUDA
     (void)stream;
 #endif
-    const Real start = time();
-    const auto applyConstraints = [&](Real representedTime, bool acceptedStart)
-    {
-        if constexpr (Host)
-            applySPHParticleConstraints(representedTime, acceptedStart, cpu::mode{});
+    if constexpr (Host)
+        applySPHParticleConstraints(representedTime, acceptedStart, cpu::mode{});
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-        else
-            applySPHParticleConstraints(representedTime, acceptedStart, gpu::mode{}, stream);
+    else
+        applySPHParticleConstraints(representedTime, acceptedStart, gpu::mode{}, stream);
 #endif
-    };
-    const auto ensureNeighborhood = [&](bool checkBoundary)
-    {
-        if constexpr (Host)
-            ensureSPHNeighborhood(cpu::mode{}, checkBoundary);
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-        else
-            ensureSPHNeighborhood(gpu::mode{}, stream, checkBoundary);
-#endif
-    };
+}
 
+template <bool Host>
+void SPHDEM::prepareFluidAcousticStep(Real start, cudaStream_t stream)
+{
     if (!SPHBoundaryStatic_)
     {
         bool changed = false;
@@ -947,18 +982,57 @@ void SPHDEM::advanceSPH(Real interval, cudaStream_t stream)
         if (changed)
             invalidateSPHAdvection();
     }
-    applyConstraints(start, true);
-    const bool startsAdvection = stepState_.timeInAdvectionStep_ <= math::defaultTolerance;
-    if (startsAdvection)
-    {
-        if constexpr (Host)
-            prepareSPHAdvectionStep(cpu::mode{});
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-        else
-            prepareSPHAdvectionStep(gpu::mode{}, stream);
-#endif
-    }
+    applyFluidConstraints<Host>(start, true, stream);
 
+    // An advection start already builds a neighborhood at this configuration.
+    const bool startsAdvection = stepState_.timeInAdvectionStep_ <= math::defaultTolerance;
+    if constexpr (Host)
+    {
+        if (startsAdvection)
+            prepareSPHAdvectionStep(cpu::mode{});
+        else
+            ensureSPHNeighborhood(cpu::mode{}, !SPHBoundaryStatic_);
+    }
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    else
+    {
+        if (startsAdvection)
+            prepareSPHAdvectionStep(gpu::mode{}, stream);
+        else
+            ensureSPHNeighborhood(gpu::mode{}, stream, !SPHBoundaryStatic_);
+    }
+#endif
+}
+
+template <bool Host>
+void SPHDEM::driftFluid(Real halfStep, cudaStream_t stream)
+{
+#if !defined(FUNDEM_HAS_CUDA) || !FUNDEM_HAS_CUDA
+    (void)stream;
+#endif
+    // Only fluid positions change during acoustic half-drifts.
+    if constexpr (Host)
+    {
+        cpu::integrateSPHPosition(fluid_.particles_, halfStep);
+        ensureSPHNeighborhood(cpu::mode{}, false);
+    }
+#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+    else
+    {
+        cuda::launchIntegrateSPHPosition(fluid_.particles_, halfStep, stream);
+        ensureSPHNeighborhood(gpu::mode{}, stream, false);
+    }
+#endif
+}
+
+template <bool Host>
+void SPHDEM::advanceSPH(Real interval, cudaStream_t stream)
+{
+    if (fluid_.particles_.hostSize() == 0)
+        return;
+
+    const Real start = time();
+    prepareFluidAcousticStep<Host>(start, stream);
     const auto parameters = fluid_.properties_.interactionParameters(gravity(), SPHPeriodicDomain_);
     const Real halfStep = 0.5 * interval;
     const auto updateDensity = [&]
@@ -971,22 +1045,8 @@ void SPHDEM::advanceSPH(Real interval, cudaStream_t stream)
                                          parameters, stepState_.neighborSearchRadius_, halfStep, stream);
 #endif
     };
-    const auto drift = [&]
-    {
-        if constexpr (Host)
-            cpu::integrateSPHPosition(fluid_.particles_, halfStep);
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-        else
-            cuda::launchIntegrateSPHPosition(fluid_.particles_, halfStep, stream);
-#endif
-    };
-    // A fresh advection search already captured the acoustic-start positions.
-    if (!startsAdvection)
-        ensureNeighborhood(!SPHBoundaryStatic_);
     updateDensity();
-    // Wall poses stay fixed during both fluid half-drifts.
-    drift();
-    ensureNeighborhood(false);
+    driftFluid<Host>(halfStep, stream);
     if constexpr (Host)
     {
         cpu::updateSPHPressureForceAndBoundaryForce(neighborhood_, fluid_.particles_, virtualParticles_, parameters);
@@ -1000,48 +1060,42 @@ void SPHDEM::advanceSPH(Real interval, cudaStream_t stream)
         cuda::launchIntegrateSPHVelocity(fluid_.particles_, gravity(), interval, stream);
     }
 #endif
-    applyConstraints(start + halfStep, false);
-    drift();
-    ensureNeighborhood(false);
+    applyFluidConstraints<Host>(start + halfStep, false, stream);
+    driftFluid<Host>(halfStep, stream);
     updateDensity();
-
-    applyConstraints(start + interval, false);
-    const bool advectionCompleted = stepState_.advanceAdvectionPhase(interval);
+    applyFluidConstraints<Host>(start + interval, false, stream);
+    const bool startAdvection = stepState_.advanceAdvectionPhase(interval);
     if constexpr (Host)
-        updateSPHAcousticTimeStep(cpu::mode{});
+        updateSPHTimeSteps(cpu::mode{}, startAdvection);
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
     else
-        updateSPHAcousticTimeStep(gpu::mode{}, stream);
+        updateSPHTimeSteps(gpu::mode{}, stream, startAdvection);
 #endif
-    if (advectionCompleted)
-        updateSPHAdvectionTimeStep();
 }
 
-void SPHDEM::advanceCouplingInterval(Real interval, cpu::mode)
+void SPHDEM::updateSPHTimeSteps(cpu::mode, bool startAdvection)
 {
-    if (!SPHBoundaryStatic_)
-    {
-        virtualParticleCoupling_.prepareKinematics(virtualParticles_, LSParticles(), gravity(), stepState_.completedDEMSteps_);
-    }
-    advanceSPH<true>(interval);
-    virtualParticleCoupling_.collectForceAndTorque(virtualParticles_, LSParticles());
-    virtualParticleCoupling_.clearKinematics();
+    const auto statistics = fluid_.particles_.hostSize() > 0 && fluid_.properties_.smoothingLength_ > math::defaultTolerance
+                                ? cpu::calculateFluidStateStatistics(fluid_.particles_, gravity())
+                                : FluidStateStatistics{};
+    updateSPHTimeSteps(statistics, startAdvection);
 }
 
-void SPHDEM::updateSPHAcousticTimeStep(cpu::mode)
+void SPHDEM::updateSPHTimeSteps(const FluidStateStatistics& statistics, bool startAdvection)
 {
-    const auto statistics =
-        fluid_.particles_.hostSize() > 0 && fluid_.properties_.smoothingLength_ > math::defaultTolerance ? cpu::calculateFluidStateStatistics(fluid_.particles_, gravity()) : FluidStateStatistics{};
-    updateSPHAcousticTimeStep(statistics);
-}
-
-void SPHDEM::updateSPHAcousticTimeStep(const FluidStateStatistics& statistics)
-{
+    auto& acoustic = stepState_.acoustic_;
+    auto& advection = stepState_.advection_;
+    const Real DEMTimeStep = timeStep();
     if (fluid_.particles_.hostSize() == 0 || fluid_.properties_.smoothingLength_ <= math::defaultTolerance)
     {
-        stepState_.acoustic_ = {timeStep(), timeStep(), 1};
+        acoustic = {DEMTimeStep, DEMTimeStep, 1};
         stepState_.maximumFluidVelocity_ = 0.0;
         stepState_.maximumFluidAcceleration_ = 0.0;
+        if (startAdvection)
+        {
+            advection = acoustic;
+            stepState_.timeInAdvectionStep_ = 0.0;
+        }
         return;
     }
 
@@ -1058,82 +1112,65 @@ void SPHDEM::updateSPHAcousticTimeStep(const FluidStateStatistics& statistics)
 
     stepState_.maximumFluidVelocity_ = statistics.maximumVelocity_;
     stepState_.maximumFluidAcceleration_ = statistics.maximumAcceleration_;
-    stepState_.acoustic_.limit_ = execution::calculateSPHAcousticTimeStep(fluid_.properties_.smoothingLength_, fluid_.properties_.soundSpeed_, stepState_.maximumFluidVelocity_);
-    if (!math::isFinite(stepState_.acoustic_.limit_) || stepState_.acoustic_.limit_ <= 0.0)
+    acoustic.limit_ = execution::calculateSPHAcousticTimeStep(fluid_.properties_.smoothingLength_, fluid_.properties_.soundSpeed_, stepState_.maximumFluidVelocity_);
+    if (!math::isFinite(acoustic.limit_) || acoustic.limit_ <= 0.0)
     {
         throw std::runtime_error("Failed to calculate a finite positive SPH acoustic time-step limit.");
     }
 
-    Real maximumSPHTimeStep = stepState_.acoustic_.limit_;
-    if (stepState_.timeInAdvectionStep_ > math::defaultTolerance)
+    Real maximumTimeStep = acoustic.limit_;
+    if (!startAdvection && stepState_.timeInAdvectionStep_ > math::defaultTolerance)
+        maximumTimeStep = std::min(maximumTimeStep, advection.timeStep_ - stepState_.timeInAdvectionStep_);
+    const auto requireStableStep = [DEMTimeStep](Real limit)
     {
-        const Real remainingAdvectionTime = stepState_.advection_.timeStep_ - stepState_.timeInAdvectionStep_;
-        maximumSPHTimeStep = remainingAdvectionTime < maximumSPHTimeStep ? remainingAdvectionTime : maximumSPHTimeStep;
-    }
-    setSPHAcousticTimeStepFromLimit(maximumSPHTimeStep);
-}
+        // Keep the slack relative to the stability limit, including very small steps.
+        if (DEMTimeStep > limit && DEMTimeStep - limit > math::defaultTolerance * limit)
+            throw std::runtime_error("The DEM time step exceeds the SPH acoustic or advection stability limit. Reduce the DEM time step.");
+    };
+    requireStableStep(maximumTimeStep);
 
-void SPHDEM::updateSPHAdvectionTimeStep()
-{
-    if (fluid_.particles_.hostSize() == 0 || fluid_.properties_.smoothingLength_ <= math::defaultTolerance)
+    if (startAdvection)
     {
-        stepState_.advection_.limit_ = timeStep();
-        stepState_.advection_.timeStep_ = timeStep();
-        stepState_.timeInAdvectionStep_ = 0.0;
-        stepState_.advection_.interval_ = 1;
-        return;
-    }
-
-    stepState_.advection_.limit_ = execution::calculateSPHAdvectionTimeStepFromLimits(fluid_.properties_.smoothingLength_,
-                                                                                         fluid_.properties_.viscousTimeScale(),
-                                                                                         stepState_.maximumFluidVelocity_,
-                                                                                         stepState_.maximumFluidAcceleration_,
-                                                                                         fluid_.properties_.maximumVelocity_);
-    if (!math::isFinite(stepState_.advection_.limit_) || stepState_.advection_.limit_ <= 0.0)
-    {
-        throw std::runtime_error("Failed to calculate a finite positive SPH advection time-step limit.");
+        advection.limit_ = execution::calculateSPHAdvectionTimeStepFromLimits(fluid_.properties_.smoothingLength_,
+                                                                             fluid_.properties_.viscousTimeScale(),
+                                                                             stepState_.maximumFluidVelocity_,
+                                                                             stepState_.maximumFluidAcceleration_,
+                                                                             fluid_.properties_.maximumVelocity_);
+        if (!math::isFinite(advection.limit_) || advection.limit_ <= 0.0)
+            throw std::runtime_error("Failed to calculate a finite positive SPH advection time-step limit.");
+        if (advection.limit_ < maximumTimeStep)
+        {
+            maximumTimeStep = advection.limit_;
+            requireStableStep(maximumTimeStep);
+        }
     }
 
-    const Real maximumSPHTimeStep = stepState_.advection_.limit_ < stepState_.acoustic_.limit_ ? stepState_.advection_.limit_ : stepState_.acoustic_.limit_;
-    setSPHAcousticTimeStepFromLimit(maximumSPHTimeStep);
-    const Real maximumAdvectionStepInterval = std::floor(stepState_.advection_.limit_ / stepState_.acoustic_.timeStep_ + math::defaultTolerance);
-    stepState_.advection_.interval_ = static_cast<int>(std::clamp(maximumAdvectionStepInterval, Real{1.0}, Real{std::numeric_limits<int>::max()}));
-    stepState_.advection_.timeStep_ = stepState_.advection_.interval_ * stepState_.acoustic_.timeStep_;
-}
-
-void SPHDEM::setSPHAcousticTimeStepFromLimit(Real maximumTimeStep)
-{
-    const Real DEMTimeStep = timeStep();
-    // Use relative slack: an absolute tolerance in seconds can exceed a small stability limit.
-    if (DEMTimeStep > maximumTimeStep && DEMTimeStep - maximumTimeStep > math::defaultTolerance * maximumTimeStep)
-    {
-        throw std::runtime_error("The DEM time step exceeds the SPH acoustic or advection stability limit. Reduce the DEM time step.");
-    }
     const Real maximumStepInterval = std::floor(maximumTimeStep / DEMTimeStep + math::defaultTolerance);
-    stepState_.acoustic_.interval_ = static_cast<int>(std::clamp(maximumStepInterval, Real{1.0}, Real{std::numeric_limits<int>::max()}));
-    stepState_.acoustic_.timeStep_ = stepState_.acoustic_.interval_ * DEMTimeStep;
+    acoustic.interval_ = static_cast<int>(std::clamp(maximumStepInterval, Real{1.0}, Real{std::numeric_limits<int>::max()}));
+    acoustic.timeStep_ = acoustic.interval_ * DEMTimeStep;
+    if (startAdvection)
+    {
+        const Real maximumAdvectionStepInterval = std::floor(advection.limit_ / acoustic.timeStep_ + math::defaultTolerance);
+        advection.interval_ = static_cast<int>(std::clamp(maximumAdvectionStepInterval, Real{1.0}, Real{std::numeric_limits<int>::max()}));
+        advection.timeStep_ = advection.interval_ * acoustic.timeStep_;
+    }
 }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
 
-void SPHDEM::initializeSPHDevice(cudaStream_t stream)
+void SPHDEM::initializeSPH(gpu::mode, cudaStream_t stream)
 {
     initializeSPHState();
     fluid_.particles_.copyHostToDeviceAsync(stream);
     virtualParticles_.copyHostToDeviceAsync(stream);
 
-    const Real supportRadius = fluid_.properties_.smoothingLength_ > math::defaultTolerance ? 2.0 * fluid_.properties_.smoothingLength_ : math::norm(maximumBoundary() - minimumBoundary());
+    const Real supportRadius = stepState_.neighborSearchRadius_;
     const auto parameters = fluid_.properties_.interactionParameters(gravity(), SPHPeriodicDomain_);
     setSPHSpatialGrid(neighborhood_.fluidGrid(), fluid_.particles_, supportRadius, minimumBoundary(), maximumBoundary(), SPHPeriodicDomain_, stream);
     setSPHSpatialGrid(neighborhood_.wallGrid(), virtualParticles_, supportRadius, minimumBoundary(), maximumBoundary(), SPHPeriodicDomain_, stream);
 
-    stepState_.neighborSearchRadius_ = supportRadius;
     if (LSParticles().usesDevice())
-    {
-        virtualParticleCoupling_.uploadPrescribedMotionMask(stream);
-        cuda::launchPrepareVirtualParticleKinematics(virtualParticles_, LSParticles(), gravity(), 0, stream,
-                                                    virtualParticleCoupling_.devicePrescribedMotionMask());
-    }
+        cuda::launchPrepareVirtualParticleKinematics(virtualParticles_, LSParticles(), 0, 0.0, stream);
     cuda::launchBuildSPHSpatialGrid(neighborhood_.fluidGrid(), fluid_.particles_, SPHPeriodicDomain_, stream);
     cuda::launchBuildVirtualParticleSpatialGrid(neighborhood_.wallGrid(), virtualParticles_, SPHPeriodicDomain_, stream);
     cuda::launchUpdateSPHPriorForceAndBoundaryForce(fluid_.particles_,
@@ -1150,17 +1187,8 @@ void SPHDEM::initializeSPHDevice(cudaStream_t stream)
                                                        parameters,
                                                        stepState_.neighborSearchRadius_,
                                                        stream);
-    cuda::launchClearVirtualParticleKinematics(virtualParticles_, stream);
-    updateSPHAcousticTimeStep(gpu::mode{}, stream);
-    updateSPHAdvectionTimeStep();
-    if (LSParticles().usesDevice())
-    {
-        cuda::launchCollectSPHHydraulicLoads(virtualParticles_, LSParticles(), virtualParticleCoupling_.ownerLoads(), stream);
-    }
-    else
-    {
-        virtualParticleCoupling_.copyForceAndTorqueFromDevice(virtualParticles_, LSParticles(), stream);
-    }
+    updateSPHTimeSteps(gpu::mode{}, stream, true);
+    collectHydraulicLoads(gpu::mode{}, stream);
     initialSPHStateRestored_ = false;
 }
 
@@ -1170,10 +1198,9 @@ void SPHDEM::prepareSPHAdvectionStep(gpu::mode, cudaStream_t stream)
     const auto boundaryStatistics = SPHBoundaryStatic_ ? BoundaryMotionStatistics{} : cuda::calculateBoundaryMotionStatistics(virtualParticles_, stream);
     updateSPHNeighborSearchRadius(boundaryStatistics);
 
-    invalidateSPHNeighborhood();
+    neighborhood_.invalidate();
     ensureSPHNeighborhood(gpu::mode{}, stream, false);
-    cuda::launchUpdateSPHFreeSurface(fluid_.particles_, virtualParticles_, neighborhood_.fluidGrid().device(), neighborhood_.wallGrid().device(), parameters, stepState_.neighborSearchRadius_, stream);
-    cuda::launchReinitializeSPHDensity(fluid_.particles_, virtualParticles_, neighborhood_.fluidGrid().device(), neighborhood_.wallGrid().device(), parameters, stepState_.neighborSearchRadius_, stream);
+    cuda::launchPrepareSPHDensityAndFreeSurface(fluid_.particles_, virtualParticles_, neighborhood_, parameters, stepState_.neighborSearchRadius_, stream);
     cuda::launchUpdateSPHPriorForceAndBoundaryForce(fluid_.particles_,
                                                     virtualParticles_,
                                                     neighborhood_.fluidGrid().device(),
@@ -1199,51 +1226,53 @@ void SPHDEM::ensureSPHNeighborhood(gpu::mode, cudaStream_t stream, bool checkBou
     neighborhood_.captureDevice(fluid_.particles_, virtualParticles_, stream);
 }
 
-void SPHDEM::advanceDeviceCouplingInterval(Real interval, cudaStream_t stream)
+const math::Vec3* SPHDEM::HybridTorqueOrigins::upload(const LSParticleContainer::host_container_type& solids, cudaStream_t stream)
 {
-    const bool deviceSolids = LSParticles().usesDevice();
-    if (!SPHBoundaryStatic_)
+    if (solids.empty())
+        return nullptr;
+    if (solids.size() > capacity_)
     {
-        if (deviceSolids)
-            cuda::launchPrepareVirtualParticleKinematics(virtualParticles_, LSParticles(), gravity(), stepState_.completedDEMSteps_, stream,
-                                                        virtualParticleCoupling_.devicePrescribedMotionMask());
-        else
-            virtualParticleCoupling_.prepareDeviceKinematics(virtualParticles_, LSParticles(), gravity(), stepState_.completedDEMSteps_, stream);
+        positions_.allocate(solids.size());
+        capacity_ = solids.size();
     }
-
-    advanceSPH<false>(interval, stream);
-
-    if (deviceSolids)
-    {
-        cuda::launchCollectSPHHydraulicLoads(virtualParticles_, LSParticles(), virtualParticleCoupling_.ownerLoads(), stream);
-        if (!SPHBoundaryStatic_)
-            cuda::launchClearVirtualParticleKinematics(virtualParticles_, stream);
-    }
-    else
-    {
-        virtualParticleCoupling_.copyForceAndTorqueFromDevice(virtualParticles_, LSParticles(), stream);
-        virtualParticleCoupling_.clearKinematics();
-    }
+    const auto* positions = &(solids.front().*rigidBody::positionField::member);
+    host_device_detail::checkCuda(cudaMemcpy2DAsync(positions_.data(), sizeof(Vec3), positions, sizeof(LSParticle), sizeof(Vec3),
+                                                   solids.size(), cudaMemcpyHostToDevice, stream), "copy Hybrid LS torque origins");
+    return positions_.data();
 }
 
-void SPHDEM::updateSPHAcousticTimeStep(gpu::mode, cudaStream_t stream)
+void SPHDEM::collectHydraulicLoads(gpu::mode, cudaStream_t stream)
 {
-    const auto statistics =
-        fluid_.particles_.hostSize() > 0 && fluid_.properties_.smoothingLength_ > math::defaultTolerance ? cuda::calculateFluidStateStatistics(fluid_.particles_, gravity(), stream) : FluidStateStatistics{};
-    updateSPHAcousticTimeStep(statistics);
+    if (LSParticles().usesDevice())
+    {
+        cuda::launchCollectSPHHydraulicLoads(virtualParticles_, LSParticles(), hydraulicLoads_, stream);
+        return;
+    }
+
+    const auto& solids = LSParticles().host();
+    const auto* torqueOrigins = virtualParticles_.deviceSize() > 0 ? hybridTorqueOrigins_.upload(solids, stream) : nullptr;
+    cuda::launchCollectSPHHydraulicLoads(virtualParticles_, torqueOrigins, solids.size(), hydraulicLoads_, stream);
+    hydraulicLoads_.copyDeviceToHost(stream);
+}
+
+void SPHDEM::updateSPHTimeSteps(gpu::mode, cudaStream_t stream, bool startAdvection)
+{
+    const auto statistics = fluid_.particles_.hostSize() > 0 && fluid_.properties_.smoothingLength_ > math::defaultTolerance
+                                ? cuda::calculateFluidStateStatistics(fluid_.particles_, gravity(), stream)
+                                : FluidStateStatistics{};
+    updateSPHTimeSteps(statistics, startAdvection);
 }
 
 void SPHDEM::copySystemDeviceToHost(cudaStream_t stream)
 {
+    // An existing synchronized snapshot already includes the LS state.
     if (outputSnapshot_.use_ == SnapshotUse::None)
         captureSPHState(stream, SnapshotUse::Retained);
-    else
-        LSDEM::copySystemDeviceToHost(stream);
 }
 
 #else
 
-void SPHDEM::initializeSPHDevice(cudaStream_t) { throw std::runtime_error("The SPH GPU backend is unavailable in this FunDEM build."); }
+void SPHDEM::initializeSPH(gpu::mode, cudaStream_t) { throw std::runtime_error("The SPH GPU backend is unavailable in this FunDEM build."); }
 void SPHDEM::copySystemDeviceToHost(cudaStream_t) {}
 
 #endif

@@ -56,8 +56,10 @@ the solver updates the per-body fluid force and world-frame torque. The solid
 kick–drift–kick steps combine that held reaction with their own contact, bond,
 and additive external loads. The solver clips acoustic intervals so native
 output and advertised synchronization points use the integrated common-time
-state. See [SPH coupling and time synchronization](docs/SPH_CORRECTIONS.md)
-for boundary sampling, observations, and continuation.
+state. Wall acceleration uses the change in virtual-particle velocity over
+the preceding completed acoustic interval. See
+[SPH coupling and time synchronization](docs/SPH_CORRECTIONS.md) for wall
+kinematics, observations, and continuation.
 
 The core library and its tests live under [`src/`](src/README.md). The repository root keeps the CMake entry point, documentation, build support, tutorials, examples, and validation cases:
 

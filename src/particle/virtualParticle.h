@@ -31,6 +31,7 @@ public:
     int ownerLSParticleIndex() const noexcept { return ownerLSParticleIndex_; }
     const Vec3& normal() const noexcept { return normal_; }
     const Vec3& acceleration() const noexcept { return acceleration_; }
+    const Vec3& acousticStartVelocity() const noexcept { return acousticStartVelocity_; }
     const Vec3& priorForce() const noexcept { return priorForce_; }
 
     /**
@@ -67,6 +68,7 @@ public:
         return true;
     }
     void setAcceleration(const Vec3& value) noexcept { acceleration_ = value; }
+    void setAcousticStartVelocity(const Vec3& value) noexcept { acousticStartVelocity_ = value; }
     void setPriorForce(const Vec3& value) noexcept { priorForce_ = value; }
 
     struct localPositionField;
@@ -75,8 +77,8 @@ public:
     struct ownerLSParticleIndexField;
     struct normalField;
     struct accelerationField;
+    struct acousticStartVelocityField;
     struct priorForceField;
-    struct previousKinematicsVelocityField;
 
     /** Mutable device view of generated virtual boundary particles. */
     struct device_type : pointMass::device_type {
@@ -86,8 +88,8 @@ public:
         int* ownerLSParticleIndex_{nullptr}; ///< Owner rigid-body indices.
         Vec3* normal_{nullptr};              ///< Current world outward normals.
         Vec3* acceleration_{nullptr};        ///< Current wall accelerations.
+        Vec3* acousticStartVelocity_{nullptr}; ///< Velocity at the acoustic interval start.
         Vec3* priorForce_{nullptr};          ///< Viscous reaction retained for the advection interval.
-        Vec3* previousKinematicsVelocity_{nullptr}; ///< Previous world velocity of the prescribed virtual particle.
     };
 
 private:
@@ -102,8 +104,8 @@ private:
     int ownerLSParticleIndex_{-1};     ///< Stable owner rigid-body index.
     Vec3 normal_{Vec3::zero()};        ///< Current world outward unit normal.
     Vec3 acceleration_{Vec3::zero()};  ///< Current wall-point acceleration.
+    Vec3 acousticStartVelocity_{Vec3::zero()}; ///< Velocity at the first DEM left endpoint.
     Vec3 priorForce_{Vec3::zero()};    ///< Viscous reaction retained for the advection interval.
-    Vec3 previousKinematicsVelocity_{Vec3::zero()}; ///< Previous world velocity of the prescribed virtual particle.
 
 public:
     struct localPositionField {
@@ -124,16 +126,16 @@ public:
     struct accelerationField {
         inline static constexpr auto member = &virtualParticle::acceleration_;
     };
+    struct acousticStartVelocityField {
+        inline static constexpr auto member = &virtualParticle::acousticStartVelocity_;
+    };
     struct priorForceField {
         inline static constexpr auto member = &virtualParticle::priorForce_;
-    };
-    struct previousKinematicsVelocityField {
-        inline static constexpr auto member = &virtualParticle::previousKinematicsVelocity_;
     };
 
     using DeviceLayout =
         deviceLayout<pointMass::positionField, pointMass::velocityField, pointMass::forceField, localPositionField, localNormalField, volumeField, ownerLSParticleIndexField, normalField,
-                     accelerationField, priorForceField, previousKinematicsVelocityField>;
+                     accelerationField, acousticStartVelocityField, priorForceField>;
 };
 
 using virtualParticleContainer = hostAoSDeviceSoA<virtualParticle, virtualParticle::DeviceLayout>;
@@ -151,8 +153,8 @@ inline virtualParticle::device_type deviceFields(virtualParticleContainer& parti
     result.ownerLSParticleIndex_ = particles.device<virtualParticle::ownerLSParticleIndexField>();
     result.normal_ = particles.device<virtualParticle::normalField>();
     result.acceleration_ = particles.device<virtualParticle::accelerationField>();
+    result.acousticStartVelocity_ = particles.device<virtualParticle::acousticStartVelocityField>();
     result.priorForce_ = particles.device<virtualParticle::priorForceField>();
-    result.previousKinematicsVelocity_ = particles.device<virtualParticle::previousKinematicsVelocityField>();
     result.size_ = static_cast<int>(particles.deviceSize());
     return result;
 }
