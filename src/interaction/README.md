@@ -333,11 +333,12 @@ Virtual particles stay grouped by LS owner as solids enter or leave.
 `VirtualParticleMotion` owns the host owner ranges and updates virtual-particle
 kinematics.
 CPU reduces reactions over each contiguous owner range in virtual-particle
-order. GPU and Hybrid reduce reactions to LS owners on the device, using
-each virtual particle's moment arm about its owner to compute world torque.
-Hybrid returns one force and torque per LS owner to the host. `SPHDEM`
-stores the held fluid force and torque separately from the applied force
-and torque used by the solid half kicks.
+order. GPU and Hybrid reduce reactions to LS owners on the device. GPU
+rotates each owner-local sample position into a world moment arm. Hybrid
+uses the world sample position minus the uploaded LS owner position and
+returns one force and torque per owner to the host. `SPHDEM` stores the held
+fluid force and torque separately from the total assembled in the LS
+particle fields.
 
 When boundaries move, each virtual particle calculates its world velocity
 using its owner's current translation velocity, angular velocity and
@@ -352,17 +353,15 @@ normals from the current owners. The fluid uses the average wall velocity
 and endpoint-based acceleration from the preceding completed interval.
 Before an interval completes, startup and deliberate kinematic edits use the
 current point velocity and zero acceleration. SPH advances with DKD and
-collects the new fluid force and torque. Both halves of each DEM KDK step
-use those values throughout the interval.
+collects the new fluid force and torque for the interval. The first solid
+half kick reads the assembled load from the previous force evaluation.
 
-DEM assembly writes raw Contact and Bond loads into the LS particle force
-and torque fields. A pass over the LS owners combines those fields with the
-held hydraulic reaction in `appliedLoads_`. `applySolidLoadControls()`
-adjusts that applied load for external forces, damping and constraints.
-An acoustic refresh combines the raw fields with the new fluid reaction and
-runs the control hook before the first half kick. Regular DEM assembly owns
-Contact and Bond history updates. The same CUDA stream orders the device
-operations.
+After drift, DEM assembly clears the LS particle force and torque fields,
+evaluates Contacts and Bonds, and adds the held fluid force and torque.
+External forces, damping and constraints finalize the same fields. The
+second half kick uses those fields and leaves them available for the next
+step. Ordinary DEM assembly owns Contact and Bond history updates. The
+solver stream orders the device operations.
 
 `SPHDEM` retains existing owner-local virtual particles across runtime initialization
 and appends virtual particles for new LS owners. Owner-map refreshes use
@@ -370,11 +369,10 @@ that collection. Removing LS owners
 retains the surviving virtual-particle order and remaps owner indices. CPU, GPU and Hybrid then refresh their required search storage and current loads; search-grid rebuilding itself leaves local sampling intact.
 
 Observations use the integrated fluid state at a synchronized acoustic
-endpoint. `SPHDEM` temporarily presents the applied solid force and torque,
-current solid-boundary geometry and wall statistics derived from the completed
-solid interval. This keeps
-search references, wall velocity history and held reactions available for
-continued integration. The GPU snapshot includes one LS state transfer;
+endpoint. Observers read the assembled LS force and torque. `SPHDEM`
+temporarily presents current solid-boundary geometry and wall statistics
+derived from the completed solid interval. Search references, wall velocity
+history and held reactions remain available for continued integration. The GPU snapshot includes one LS state transfer;
 follow-up host synchronization reuses that snapshot. In Hybrid, the device
 supplies per-virtual-particle force, viscous prior force and effective volume
 for observation. The host retains the virtual particles' kinematics and

@@ -53,7 +53,8 @@ public:
     int addSPHParticle(const SPHParticle& value);
     /** Appends a batch and returns the first stable index. */
     int addSPHParticles(std::vector<SPHParticle> values);
-    /** Appends a cell-centered rectangular lattice of SPH particles. */
+    /** Appends cell-centered SPH particles from the nearest spacing-aligned block corner.
+     * Exact half-spacing ties round away from zero. */
     int addSPHBlock(const Vec3& blockMinimum, const int3& particleCount, const Vec3& initialVelocity = Vec3::zero());
     /** Removes LS owners and their virtual particles, preserving surviving local quadrature and remapping ownership. */
     std::vector<int> removeLSParticles(const std::vector<int>& indices) override;
@@ -119,16 +120,12 @@ protected:
     void initialize(gpu::mode, cudaStream_t stream) override;
     /** Initializes device SPH state and host LS boundary state. */
     void initialize(hybrid::mode, cudaStream_t stream) override;
-    /** Advances one all-host multirate SPH/LS step. */
+    /** Advances LS particles on the host. The solver mode selects the fluid backend. */
     void advanceCPU(Real timeStep) override;
     /** Prepares prescribed motion before boundary sampling and the first solid half kick. */
     virtual void beforeLSParticleDrift(cpu::mode) {}
     /** Prepares device prescribed motion before the leading fluid interval is evaluated. */
     virtual void beforeLSParticleDrift(gpu::mode, cudaStream_t) {}
-    /** Applies external loads and constraints to the result of Contact/Bond plus fluid load assembly. */
-    virtual void applySolidLoadControls(const LSParticleContainer::host_container_type&, std::vector<ForceAndTorque>&) {}
-    /** Receives solid kinematics and the device arrays for the assembled loads. */
-    virtual void applySolidLoadControls(LSParticle::device_type, cudaStream_t) {}
     /** Advances one all-device multirate SPH/LS step. */
     void advanceGPU(Real timeStep) override;
     /** Advances one SPH-device/LS-host multirate step. */
@@ -227,21 +224,13 @@ private:
     /** Initializes fluid state and loads for the selected backend. */
     void initializeSPH(cpu::mode);
     void initializeSPH(gpu::mode, cudaStream_t stream);
-    /** Shared solid KDK schedule, with host or device integration. */
-    template <bool Host> void advanceSolidStep(Real timeStep, cudaStream_t stream);
     void assembleForceAndTorque(Real historyTimeStep, cpu::mode);
     void assembleForceAndTorque(Real historyTimeStep, gpu::mode, cudaStream_t stream);
-    void applyLSParticleLoads(cpu::mode);
-    void applyLSParticleLoads(gpu::mode, cudaStream_t stream);
-    void kickSolid(Real halfTimeStep, cpu::mode);
-    void kickSolid(Real halfTimeStep, gpu::mode, cudaStream_t stream);
-    /** Exchanges the host Contact/Bond fields with applied loads during a reversible observation. */
-    void swapHostSolidLoads() noexcept;
     /** Saves host integration buffers and exposes a synchronized endpoint view. */
     void captureSPHState(cudaStream_t stream, SnapshotUse use);
     /** Restores host integration buffers without updating the device. */
     void restoreSPHState() noexcept;
-    /** Computes a leading acoustic interval and assembles the total load for its first solid kick. */
+    /** Advances the fluid and records its force and torque for the next solid load assembly. */
     void beginSPHInterval(cudaStream_t stream);
     int planSPHInterval(cudaStream_t stream);
     void requireCompletedSPHStep() const;
@@ -262,12 +251,14 @@ private:
     void ensureSPHNeighborhood(cpu::mode, bool checkBoundary);
     /** Rebuilds device grids only when motion has exhausted the search skin. */
     void ensureSPHNeighborhood(gpu::mode, cudaStream_t stream, bool checkBoundary);
-    /** Updates boundary/source state and checks the acoustic-start neighborhood. */
-    template <bool Host> void prepareFluidAcousticStep(Real start, cudaStream_t stream);
-    template <bool Host> void applyFluidConstraints(Real representedTime, bool acceptedStart, cudaStream_t stream);
-    template <bool Host> void driftFluid(Real halfStep, cudaStream_t stream);
-    /** Shares the DKD and load evaluation schedule across CPU and CUDA. */
-    template <bool Host> void advanceSPH(Real interval, cudaStream_t stream = nullptr);
+    /** Updates boundary and source state and checks the acoustic-start neighborhood. */
+    void prepareFluidAcousticStep(Real start, cpu::mode);
+    void prepareFluidAcousticStep(Real start, gpu::mode, cudaStream_t stream);
+    void driftFluid(Real halfStep, cpu::mode);
+    void driftFluid(Real halfStep, gpu::mode, cudaStream_t stream);
+    /** Advances one fluid acoustic step with DKD integration. */
+    void advanceSPH(Real interval, cpu::mode);
+    void advanceSPH(Real interval, gpu::mode, cudaStream_t stream);
     /** Updates the SPH time limits from host state statistics. */
     void updateSPHTimeSteps(cpu::mode, bool startAdvection);
     /** Updates the SPH time limits from device-reduced state statistics. */
@@ -282,7 +273,6 @@ private:
     std::vector<SPHParticleVTUField> SPHParticleVTUFields_; ///< Optional SPH output fields.
     VirtualParticleMotion boundaryMotion_;
     FluidForceAndTorqueContainer hydraulicLoads_;                         ///< Held fluid force and torque for each LS owner.
-    AppliedLoadContainer appliedLoads_;                       ///< Final force and torque for the solid half kick.
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
     class HybridTorqueOrigins
     {

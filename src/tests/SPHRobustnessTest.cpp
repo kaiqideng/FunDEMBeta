@@ -73,7 +73,7 @@ void testSearchSkin()
     require(neighborhood.needsRebuild(particles, boundaries, 0.02), "An approaching pair crossing cells did not expire the search skin.");
     neighborhood.buildHost(particles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
     const FluidInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, math::Vec3::zero()};
-    cpu::updateSPHPressureForceAndBoundaryForce(neighborhood, particles, boundaries, parameters);
+    cpu::updateSPHPressureForce(neighborhood, particles, boundaries, parameters);
     require(math::norm(particles.host()[0].force()) > 0.0, "The approaching neighbor was not recovered by rebuilding.");
     require(math::norm(particles.host()[0].force() + particles.host()[1].force()) < math::defaultTolerance, "Rebuilt fluid pair lost force symmetry.");
     boundaries.host().emplace_back();
@@ -203,7 +203,7 @@ void testFailedAcousticStartDoesNotAdvanceOrExposeState()
             "A half-advanced acoustic interval was available for retry or output.");
 }
 
-void addTestWall(SPHDEM& solver)
+void addTestWall(SPHDEM& solver, const math::Vec3& position = math::Vec3::zero())
 {
     levelset::BoxWall wall{{0.1, 0.1, 0.1}};
     wall.buildLSGrid(0.02, 3);
@@ -212,6 +212,7 @@ void addTestWall(SPHDEM& solver)
     LSParticle owner;
     owner.setGeometry(solver.geometries(), geometry);
     owner.setMaterial(solver.materials(), materialIndex);
+    owner.setPosition(position);
     owner.setVelocity({0.1, 0.0, 0.0});
     solver.addLSParticle(owner);
 }
@@ -265,16 +266,16 @@ void testOutOfRangeWallSampling()
     solver.setBoundary({-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0});
     solver.setTimeStep(1.0e-5);
     solver.setSPHProperties(0.02, 0.026, 1000.0, 0.0);
-    addTestWall(solver);
-    solver.addSPHParticle(SPHParticle{{1.0e10, 0.0, 0.0}});
+    addTestWall(solver, {1.0e10, 0.0, 0.0});
+    solver.addSPHParticle(SPHParticle{math::Vec3::zero()});
     bool rejected = false;
     try
     {
         solver.initialize();
     }
-    catch (const std::length_error&)
+    catch (const std::length_error& error)
     {
-        rejected = true;
+        rejected = std::string_view(error.what()).find("SPH boundary sampling lattice is out of index range") != std::string_view::npos;
     }
     require(rejected && solver.virtualParticles().hostSize() == 0, "An out-of-range wall lattice left partially generated samples.");
 }

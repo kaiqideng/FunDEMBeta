@@ -81,7 +81,7 @@ void testDenseDeviceGridBounds()
     cuda::launchBuildSPHSpatialGrid(fluidGrid, particles);
     const FluidInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, Vec3::zero()};
     virtualParticleContainer noWalls;
-    cuda::launchUpdateSPHPressureForceAndBoundaryForce(particles, noWalls, fluidGrid.device(), wallGrid.device(), parameters, supportRadius);
+    cuda::updateSPHPressureForce(particles, noWalls, fluidGrid.device(), wallGrid.device(), parameters, supportRadius);
     particles.copyDeviceToHost();
     require(math::norm(particles.host()[0].force()) > 1.0e-6, "A far positive particle pair must be found in the upper grid cell.");
     requireNear(particles.host()[0].force() + particles.host()[1].force(), Vec3::zero(), "Clamping dense coordinates must preserve opposite pair forces.");

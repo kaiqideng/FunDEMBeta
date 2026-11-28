@@ -131,7 +131,11 @@ An LS–LS Contact stores its master-local surface-node index. Each expanded `su
 
 SPH material properties are uniform solver configuration. A user-created `SPHParticle` supplies position and velocity; insertion assigns mass and reference density. CPU and GPU interaction stages update density, pressure, density rate, force, and free-surface state.
 
-Each LS owner is sampled once when fluid particles are available. New owners use a uniform lattice anchored by the current first fluid particle and spaced by the configured SPH spacing. The LS grid is interpolated at each candidate point; solid-side samples within a two-smoothing-length boundary band receive one lattice-cell volume. Sampling is deferred while the fluid container is empty.
+Each new LS owner is sampled once when fluid is available. With SPH spacing
+`s`, the fixed world lattice has sample origin `(s/2, s/2, s/2)` and spacing
+`s` along each axis. The LS grid is interpolated at each candidate point.
+Solid-side samples within a two-smoothing-length boundary band receive one
+lattice-cell volume.
 
 Within the same solver, later initialization retains existing owner-local positions, normals and sample order and appends samples only for new LS owners. Fluid motion or an LS pose change therefore leaves the accepted local discretization intact. Coupling refreshes world positions and normals from the current owner pose, together with velocity, acceleration and loads. An application boundary hook can set a sample's active volume while retaining its local geometry and slot. Removing LS owners keeps surviving samples in order and remaps their owner indices through the returned compaction map. A legal explicit spacing or smoothing-length change invalidates the sampling and causes a fresh generation on the next initialization.
 

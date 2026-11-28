@@ -166,8 +166,9 @@ Disposable contact-range/history buffers may be rebuilt.
 For SPH, `commitDeferredStateForMutation()` accepts the synchronized state
 and resets the integration schedule and searches for the edit. Accepted
 fluid particles retain their indices. Existing LS
-owners retain their local virtual-wall samples; only new owners are sampled once
-fluid is available. Removal keeps surviving samples in order and remaps their
+owners retain their local virtual-wall samples. New owners are sampled when
+fluid is available on the fixed world lattice with origin `(s/2, s/2, s/2)`
+for spacing `s`. Removal keeps surviving samples in order and remaps their
 owner indices. Initialization refreshes world geometry, coupling references,
 boundary volumes, current loads and CPU/CUDA search storage. A legal explicit change
 to SPH spacing or smoothing length invalidates the sampling. An unchanged
@@ -189,7 +190,6 @@ The solver groups its state by stage and lifetime.
 | `FluidNeighborhood` | CPU fluid and wall neighbor rows, CUDA fluid and wall grids, reference positions for search reuse, and staged densities for advection preparation. |
 | `VirtualParticleMotion` | Host owner ranges and operations on virtual-particle kinematics. |
 | `hydraulicLoads_` | Held fluid force and world torque per LS owner. |
-| `appliedLoads_` | Force and world torque after load controls. Solid half kicks and synchronized observations use these values. |
 | `OutputSnapshot` | Reversible host fluid and wall buffers for a synchronized observation or solve completion. |
 
 Resetting `StepState` to its defaults clears the interval and stability progress.
@@ -215,12 +215,17 @@ place. Subsequent stepping and synchronized observations reject the failed
 solver instance. To continue a failed run, initialize a new solver from
 valid input or a previously accepted State.
 
-The current acoustic interval retains its own integer length because the stability calculation may already have selected a different length for the next interval. Its completed DEM-step count, remaining substeps, and physical duration are derived from the current interval's two counters and the DEM step. A second fluid clock and initialized-population caches are unnecessary: new fluid intervals start only when the solid clock reaches the preceding acoustic endpoint, and changed models use normal initialization. CPU and Hybrid share host-solid advancement and force assembly; device SPH stages consume the common interaction-parameter record.
+The current acoustic interval retains its own integer length. The stability
+calculation may already have selected a different length for the next
+interval. Two counters and the DEM time step give the completed and remaining
+DEM steps and the interval duration. A new fluid interval starts when the
+solid clock reaches the preceding acoustic endpoint.
 
-The backend entry points call `advanceSolidStep`. CPU and Hybrid use its
-host-solid path, while GPU uses its device-solid path. Each call prepares the
-solid motion, opens an acoustic interval if due, samples wall-point velocities
-and executes one solid KDK step.
+`advanceCPU()` performs the host solid step. `advanceHybrid()` uses that
+same path, which selects the CUDA stream for Hybrid fluid work.
+`advanceGPU()` performs the device solid step. Both solid paths prepare prescribed motion,
+open an acoustic interval if due, sample wall-point velocities when needed,
+and execute one solid KDK step.
 
 Source preparation precedes fluid integration. Free-surface classification
 stays fixed during a DKD interval. The acoustic time step is an integer
@@ -232,9 +237,9 @@ acoustic or advection/viscous limit.
 At each advection start, `SPHDEM` refreshes the applicable boundary and source
 state and builds the fluid and virtual-wall search. One neighbor pass
 classifies the free surface from old densities and stages new densities.
-A separate pass writes density and pressure before the solver evaluates the
-viscous prior force. It uses this newly
-built search for the first density half-step. At the other acoustic starts,
+A separate pass writes density and pressure before
+`updateSPHViscousForce()` stores the viscous fluid and wall forces. The
+first density half-step uses the newly built search. At the other acoustic starts,
 it checks fluid displacement and includes wall displacement when the boundary
 can move. Both DKD half drifts check fluid displacement only because wall
 positions hold throughout each acoustic step.
@@ -252,11 +257,11 @@ geometry from the current solid pose and reads the preceding interval's
 average point velocity and endpoint-based acceleration. Startup uses
 current point velocity and zero acceleration. The fluid advances first
 over `H = N * DEM_dt`. Pressure and viscous reactions give each LS owner
-the new hydraulic force and world torque before the first solid half
-kick. Both half kicks of all `N` solid steps use that fluid force and torque.
+the new hydraulic force and world torque. The first solid half kick still
+uses the preceding assembled load. After drift, force assembly adds the
+new fluid force and torque to the LS particle fields. The second half kick
+and subsequent assemblies use that reaction until the next interval.
 Contact, Bond, gravity and external loads follow their DEM schedule.
-This explicit partitioned method applies the hydraulic impulse through
-the ordinary KDK half kicks.
 
 ### Optional SPH Periodic Neighbors
 
@@ -361,28 +366,26 @@ Repeated `solve()` calls preserve time, total step count, frame count, valid con
 external-load hook before the second velocity half-kick. `SphereDEM` adds its
 sphere and mixed sphere–LS interactions before the external-load hook.
 
-`SPHDEM` assembles the second half-kick load in this order:
+The first solid half kick in `SPHDEM` reads the force and torque already
+assembled on the LS particle, including at the start of a new acoustic
+interval. The second half kick follows a fresh force assembly:
 
 ```text
-clear LS particle force and torque
-    -> write raw Contact and Bond loads to the LS particles
-    -> compose raw loads and held fluid loads into the applied buffer
-    -> applySolidLoadControls (external loads, damping and constraints)
-    -> second velocity half-kick from the applied buffer
+drift the LS particles
+    -> clear LS particle force and torque
+    -> evaluate Contact and Bond loads into the LS particle fields
+    -> add the current acoustic interval's fluid force and torque to those fields
+    -> addLSParticleExternalForceAndTorque (external loads, damping and constraints)
+    -> second velocity half kick from the LS particle fields
 ```
 
-CPU and Hybrid compose the held fluid load in a per-owner pass. GPU does
-the same in one CUDA launch. The raw mechanical force and torque remain in
-the LS particle fields as assembled at the current pose. At a new acoustic
-interval, the solver advances the fluid first and combines the new fluid
-force and torque with those raw fields before the first half-kick. Interior first half-kicks
-reuse the applied load from the preceding force assembly.
-
-The control hook can evaluate loads twice at the same solid time. Contact
-and Bond histories advance with ordinary DEM assembly. On CPU and Hybrid
-the hook receives const host particles and a mutable `std::vector<ForceAndTorque>&`
-of applied loads. On GPU it receives an LS device view with the force and
-torque pointers set to the applied arrays, plus the solver stream.
+CPU and Hybrid call `addSPHForceAndTorque()` on the host LS fields. GPU
+uses `launchAddSPHForceAndTorque()` on the device LS fields. Both then use
+the inherited external-load hook and ordinary DEM velocity integrator.
+The CUDA solver stream orders the device operations. Initialization
+assembles the initial LS loads. Ordinary DEM assembly
+advances Contact and Bond histories. The acoustic update only refreshes
+the held fluid reaction.
 
 ## SPH Stage Coordination
 
@@ -395,17 +398,23 @@ they need candidates. Backend stages share the physical parameters in
 
 The solver owns uniform SPH configuration, time-step selection, advection/acoustic stage ordering, and snapshot restoration. It passes current values to the interaction components for each stage and decides when a neighborhood must be rebuilt. The components do not advance the solver clock or choose an output schedule.
 
-CPU, GPU, and Hybrid share the `advanceSPH` sequence.
-`prepareFluidAcousticStep` updates wall quadrature when needed, applies start
-constraints, and prepares or checks the neighborhood. Each `driftFluid` call
-advances fluid positions and checks fluid displacement. The fluid uses DKD
-and evaluates pressure and the corresponding boundary reaction once per
-acoustic step. The solver overwrites the per-owner fluid force and world-frame
-torque at the start of each interval. Both KDK half kicks of every solid
-substep use the held fluid reaction. The load assembly above applies external
-loads and finalizes the total at the acoustic start and each ordinary solid
-force stage. Host interaction stages and CUDA kernels share the formulas
-in `execution/sphFunctions.h`.
+The host and CUDA overloads of `advanceSPH()` follow the same DKD order.
+CPU runs the host fluid path. GPU and Hybrid run the CUDA fluid path.
+`prepareFluidAcousticStep()` updates wall quadrature as needed, calls
+`applySPHParticleConstraints()` at the acoustic start, and prepares or checks
+the neighborhood. Both paths advance density by half a step before the first
+`driftFluid()` and check fluid displacement at the end of each half drift.
+Between the drifts, `updateSPHPressureForce()` adds the pressure force and wall
+reaction to the stored viscous contributions. The full fluid velocity kick
+then precedes the midpoint constraint. The second half drift is followed by
+the remaining density update, the endpoint constraint and the time-step
+update. Host interaction stages and CUDA kernels share the formulas in
+`execution/sphFunctions.h`.
+
+The solver updates the per-owner fluid force and world torque at the start
+of each interval. The first solid half kick reads the preceding assembled
+load. Post-drift solid force assembly adds the held reaction and applies
+external controls on the DEM schedule.
 
 For moving boundaries, each virtual particle accumulates its instantaneous
 world velocity at the DEM left endpoints on the active solid backend.
@@ -447,11 +456,11 @@ A synchronized observation evaluates source fields at the represented time
 and projects the current virtual-wall geometry. The wall acceleration
 diagnostic uses the virtual point's saved start velocity and its current
 end velocity. It returns zero when no completed interval is available.
-The LS observation exposes the force and torque supplied to integration.
-CPU and Hybrid temporarily expose these values on the host particles. GPU
-copies the applied load fields, remaining LS fields and interactions when it
-captures a new snapshot. Further host synchronization reuses the active view. Hybrid downloads per-virtual-particle force, viscous
-prior force and effective volume for observation. Hybrid keeps wall
+The LS observation reads the assembled force and torque directly from the
+particle fields. GPU copies LS state and interactions when it makes a new
+snapshot. Further host synchronization reuses the active view. Hybrid
+downloads per-virtual-particle force, viscous prior force and effective
+volume for observation. Hybrid keeps wall
 kinematics and start point velocities on the host. Temporary host data
 are restored even if an observer throws.
 

@@ -1152,16 +1152,16 @@ behaviour.
 ## 10. User-defined external force and torque
 
 `SphereDEM` and `LSDEM` assemble Contact and Bond loads before calling their
-external-load hooks. `SPHDEM` uses `applySolidLoadControls()` after assembling
-the current Contact, Bond and hydraulic loads. Use that hook to add external
-loads, then apply damping and prescribed-motion projection. Gravity enters
-velocity integration separately.
+external-load hooks. `SPHDEM` uses the inherited
+`addLSParticleExternalForceAndTorque()` hook after assembling Contact, Bond
+and fluid loads. Use that hook to add external loads, then apply damping
+and prescribed-motion projection. Gravity enters velocity integration
+separately.
 
-At a new acoustic interval, the solver advances the fluid first, then uses
-the resulting hydraulic load and the mechanical loads already in the LS
-particle fields. It applies controls to the fresh combination before the
-first solid kick. Advance persistent history on the accepted step schedule,
-since load controls can run twice at one solid time.
+At a new acoustic interval, the solver advances the fluid before the solids.
+The first solid half kick reads the preceding assembled load. After drift,
+ordinary force assembly adds the current fluid reaction and calls the
+external-load hook.
 
 Use the host overloads for CPU and Hybrid solids and the CUDA overloads for
 GPU solids. The CUDA overloads work on the supplied solver stream. See the
@@ -1210,21 +1210,11 @@ void addLSParticleExternalForceAndTorque(
     fundem::LSParticle::device_type, cudaStream_t stream) override;
 ```
 
-For `SPHDEM`, the load-control overloads are:
-
-```cpp
-void applySolidLoadControls(
-    const fundem::LSParticleContainer::host_container_type& particles,
-    std::vector<fundem::ForceAndTorque>& loads) override;
-void applySolidLoadControls(
-    fundem::LSParticle::device_type particles, cudaStream_t stream) override;
-```
-
-On the host, read kinematics from `particles` and adjust force and torque in
-`loads`. The device view points its force and torque fields at the equivalent
-applied load buffers. Synchronized observations expose these applied loads.
-Implement device overrides in a CUDA translation unit and launch on the
-supplied stream.
+`SPHDEM` uses the same LS host and device overloads. The host hook receives
+`fundem::LSParticleContainer::host_container_type&`. Read kinematics and
+adjust force and torque through the particle fields in both backends.
+Synchronized observations read the assembled fields. Implement device
+overrides in a CUDA translation unit and launch on the supplied stream.
 
 ## 11. Time stepping and solve lifecycle
 
@@ -1534,7 +1524,11 @@ simulation.addSPHParticle(fluidParticle);
 
 ### 14.2 Rectangular block
 
-`blockMinimum` is the lower corner of the block's lattice domain. Particles are placed at cell centers:
+`blockMinimum` requests the lower corner of the block. The solver rounds
+each coordinate to the nearest multiple of the SPH spacing `s`, with
+halfway values rounded away from zero. The particle counts stay as supplied.
+Particles occupy the cell centers on the fixed world lattice with sample
+origin `(s/2, s/2, s/2)`.
 
 ```cpp
 simulation.addSPHBlock(
@@ -1554,7 +1548,7 @@ invalidates affected search and advection caches before integration.
 With existing LS boundaries, seed at least one SPH particle before the first
 coupled source emits through this hook. An Event can also add its first fluid
 through the regular particle insertion interface before initializing its
-coupled state. This gives the wall sampler a fluid-lattice origin.
+coupled state. A nonempty fluid population enables LS boundary sampling.
 
 The host and device `applySPHParticleConstraints()` hooks evaluate
 constraints at the acoustic start, after the velocity kick, and at the
@@ -1570,13 +1564,17 @@ are optional. [SPH stage coordination](../src/solver/README.md#sph-stage-coordin
 ### 14.4 Level-set walls
 
 CPU, GPU, and Hybrid apply the same wall kinematics to fixed, force-driven,
-and prescribed LS owners. For moving boundaries each solid step accumulates
-motion by LS owner. The acoustic update uses those sums to evaluate the mean
-velocity of each virtual particle. A velocity reset or a changed prescribed
+and prescribed LS owners. For moving boundaries each solid step adds every
+virtual particle's instantaneous point velocity to its running sum. The
+acoustic update divides the sum by the number of completed solid steps. A velocity reset or a changed prescribed
 trajectory begins a fresh motion reference at the synchronized event or reset
 step.
 
-SPH boundaries use fixed or movable `LSParticle` owners. When fluid is available, `SPHDEM` samples each new LS owner on a uniform lattice at the configured SPH spacing, anchored by the current first fluid particle. It interpolates the level-set grid to retain solid-side samples within the two-smoothing-length boundary band. Owners added before any fluid are sampled when fluid first becomes available. Users do not add virtual particles directly.
+SPH boundaries use fixed or movable `LSParticle` owners. `SPHDEM` samples
+each new LS owner on the fixed world lattice with sample origin
+`(s/2, s/2, s/2)` and spacing `s`. The level-set grid retains solid-side
+samples within the two-smoothing-length boundary band. Owners added before
+any fluid are sampled when fluid first becomes available.
 
 Later events or runtime edits in the same solver preserve each existing owner's local sample positions, normals and order. New owners append their own samples. The coupling stage updates world positions and normals from the owner's current position and orientation. Removing an owner retains surviving samples and remaps their owner indices; a legal explicit spacing or smoothing-length change requires fresh sampling. CPU, GPU and Hybrid share this host sampling policy and refresh their own search and coupling state afterward.
 
@@ -1610,9 +1608,11 @@ SPH uses DKD with two half position steps around a full velocity step. Solid
 DEM uses KDK with two half velocity steps around a full position and
 orientation update. At a common acoustic boundary the fluid advances
 first over `H = N * DEM_dt`. The solver sums pressure and viscous reactions
-into a force and a world-frame torque for each LS owner. Each of the `N`
-solid substeps uses that same fluid load in both half kicks. Contact,
-Bond and other solid forces continue to update on the DEM schedule.
+into a force and a world-frame torque for each LS owner. The first solid
+half kick reuses the assembled load from the preceding evaluation. After
+drift, the solver adds the new fluid load to the Contact and Bond loads in
+the LS particle fields, applies load controls and performs the second half
+kick. The held fluid load stays current until the next acoustic interval.
 
 Wall geometry uses the current solid pose. Wall velocity is averaged over
 the preceding completed DEM interval. Wall acceleration is the difference

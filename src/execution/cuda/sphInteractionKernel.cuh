@@ -47,8 +47,8 @@ void launchCollectSPHHydraulicLoads(const virtualParticleContainer& virtualParti
                                    FluidForceAndTorqueContainer& loads,
                                    cudaStream_t stream = nullptr);
 /** Combines the solid and fluid forces and torques for the next kick. */
-void launchComposeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
-                           AppliedLoadContainer& appliedLoads, cudaStream_t stream = nullptr);
+void launchAddSPHForceAndTorque(LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
+                              cudaStream_t stream = nullptr);
 
 /** Classifies the free surface and reinitializes unconstrained fluid densities. */
 void launchPrepareSPHDensityAndFreeSurface(SPHParticleContainer& particles,
@@ -66,22 +66,22 @@ void launchUpdateSPHDensity(SPHParticleContainer& particles,
                             math::Real neighborSearchRadius,
                             math::Real timeStep,
                             cudaStream_t stream = nullptr);
-/** Evaluates viscous/prior acceleration and the matching boundary reaction. */
-void launchUpdateSPHPriorForceAndBoundaryForce(SPHParticleContainer& particles,
-                                               virtualParticleContainer& virtualParticles,
-                                               const spatialGridContainer::const_device_type& particleSpatialGrid,
-                                               const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
-                                               const FluidInteractionParameters& parameters,
-                                               math::Real neighborSearchRadius,
-                                               cudaStream_t stream = nullptr);
-/** Evaluates pressure acceleration and the matching boundary reaction. */
-void launchUpdateSPHPressureForceAndBoundaryForce(SPHParticleContainer& particles,
-                                                  virtualParticleContainer& virtualParticles,
-                                                  const spatialGridContainer::const_device_type& particleSpatialGrid,
-                                                  const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
-                                                  const FluidInteractionParameters& parameters,
-                                                  math::Real neighborSearchRadius,
-                                                  cudaStream_t stream = nullptr);
+/** Stores the fluid viscous force and the matching boundary reaction. */
+void updateSPHViscousForce(SPHParticleContainer& particles,
+                           virtualParticleContainer& virtualParticles,
+                           const spatialGridContainer::const_device_type& particleSpatialGrid,
+                           const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
+                           const FluidInteractionParameters& parameters,
+                           math::Real neighborSearchRadius,
+                           cudaStream_t stream = nullptr);
+/** Adds pressure forces to the retained fluid and boundary viscous forces. */
+void updateSPHPressureForce(SPHParticleContainer& particles,
+                            virtualParticleContainer& virtualParticles,
+                            const spatialGridContainer::const_device_type& particleSpatialGrid,
+                            const spatialGridContainer::const_device_type& virtualParticleSpatialGrid,
+                            const FluidInteractionParameters& parameters,
+                            math::Real neighborSearchRadius,
+                            cudaStream_t stream = nullptr);
 /** Integrates SPH velocity using the current split-force state. */
 void launchIntegrateSPHVelocity(SPHParticleContainer& particles, const math::Vec3& gravity, math::Real timeStep, cudaStream_t stream = nullptr);
 /** Integrates SPH particle positions on @p stream. */

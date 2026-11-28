@@ -27,7 +27,7 @@
 | `FunDEM.Math` | `MathTest.cu` | Vectors, matrices, quaternions, and host/device mathematical consistency |
 | `FunDEM.HostAoSDeviceSoA` | `HostAoSDeviceSoATest.cu` | Device layout, field access, size/copy semantics, and suffix append preserving an evolving Device prefix across growth |
 | `FunDEM.SPHState.CPU` | `SPHCPUStateTest.cpp` | CPU SPH neighborhoods, synchronized output and continuation, and stability limits |
-| `FunDEM.SPHCoupling` | `SPHCouplingTest.cpp` | Held hydraulic force and world torque, DKD/KDK momentum budgets, base-load retention, wall motion history across synchronized observations, runtime boundary sampling, and fixed-schedule continuation on CPU/GPU/Hybrid |
+| `FunDEM.SPHCoupling` | `SPHCouplingTest.cpp` | Held fluid force and world torque, DKD/KDK impulse budgets, preceding-load reuse at an acoustic boundary, wall motion history across synchronized observations, runtime boundary sampling, and fixed-schedule continuation on CPU/GPU/Hybrid |
 | `FunDEM.SPHRobustness` | `SPHRobustnessTest.cpp` | Invalid computed-density diagnostics, search-skin expiry, safe source discretization, and integer-aligned acoustic-step limits |
 | `FunDEM.SPHState` | `SPHStateTest.cu` | Hybrid CUDA SPH kernels, synchronized output, host/device consistency, and CPU/Hybrid numerical agreement |
 | `FunDEM.SPHRobustness.GPU` | `SPHRobustnessTest.cu` | Device displacement guards, CPU/GPU invalid-density diagnostics, and approaching-pair recovery during a reused advection interval in GPU/Hybrid modes |

@@ -87,9 +87,9 @@ build grid -> count candidates -> prefix sum -> grow contact storage
 ```text
 each acoustic step:
     refresh moving boundaries and apply source constraints
-    -> [advection start: build grids -> classify surface and stage density -> commit density and pressure -> viscous prior force]
+    -> [advection start: build grids -> classify surface and stage density -> commit density and pressure -> updateSPHViscousForce]
     -> [other acoustic starts: check fluid displacement and include walls if the boundary moves]
-    -> density half step -> position half step -> check fluid displacement -> pressure force
+    -> density half step -> position half step -> check fluid displacement -> updateSPHPressureForce
     -> velocity step -> apply constraints -> position half step -> check fluid displacement -> density half step
     -> apply endpoint constraints -> collect hydraulic loads
 ```
@@ -108,19 +108,27 @@ The first sorted key detects such input before cell ranges are written.
 Fluid-state and boundary-kinematics reductions share the CPU diagnostic rules.
 [Shared SPH state](../../interaction/sphInteraction.h)
 
-Wall reaction uses atomic additions because many fluid particles can
-contribute to one virtual boundary point. Each fluid thread writes its own
-density, pressure, prior force and total force. `launchCollectSPHHydraulicLoads()`
-clears the fluid force and torque for each body, then accumulates its
-samples' world-frame forces and moments at the acoustic update. `launchComposeSPHLoads()` reads
-the raw Contact and Bond loads from the LS particle fields and combines
-them with the hydraulic loads in separate applied force and torque arrays.
-The load-control hook receives a device view of those applied fields, and
-the solid velocity kernels read the same arrays. The solver stream orders
-composition, controls and integration. In Hybrid, the GPU reduces virtual-particle forces and
-moments about the uploaded LS reference positions. The transfer supplies
-`LSParticle::position()` as the torque origin for each owner, including fixed
-walls. The host receives one packed force and torque per owner.
+`updateSPHViscousForce()` clears each wall sample's viscous force and launches
+a dedicated kernel to compute the prior fluid and wall forces.
+`updateSPHPressureForce()` seeds the total wall force with that stored
+viscous reaction and launches the pressure kernel. The pressure kernel uses
+the stored viscous fluid force as the starting point for the total force.
+Multiple fluid threads can contribute to one virtual boundary point, so both
+kernels add wall reactions atomically.
+
+The two `launchCollectSPHHydraulicLoads()` overloads launch separate
+kernels on the supplied stream at the acoustic update. The GPU solver
+rotates each sample's owner-local position by its owner's orientation.
+Hybrid subtracts the uploaded `LSParticle::position()` from the sample's
+world position, including for fixed walls. Both kernels accumulate sample
+forces and moments `cross(arm, force)` into the cleared per-owner result.
+Hybrid copies one packed force and torque per owner to the host.
+
+The first solid half kick uses the existing LS force and torque. After
+each solid drift, Contact and Bond assembly refreshes the fields.
+`launchAddSPHForceAndTorque()` adds the current fluid force and torque to
+them. The external-load hook and second solid half kick use the same LS
+fields. The solver stream orders assembly, controls and integration.
 
 `launchAccumulateVirtualParticleVelocity()` evaluates each wall point's
 world velocity at the DEM left endpoint. The first sample writes the

@@ -34,8 +34,8 @@ required synchronization point. Source transitions may shorten the interval.
 
 `observeCurrentState(callback)`, immediate native output and physical runtime
 edits require a synchronization point. Every observation uses the integrated
-fluid endpoint. The temporary host view exposes the solid force and torque
-used for integration, evaluates source constraints and presents the current
+fluid endpoint. The host view reads the assembled LS force and torque, evaluates source
+constraints on temporary fluid data and presents the current
 virtual-wall geometry. Wall acceleration uses the
 completed interval's endpoint velocity difference. Before a first completed
 interval, wall velocity comes from the current owner and acceleration is zero.
@@ -56,38 +56,36 @@ The application retains its own source state.
 
 ## 2. A common held-load convention
 
-Affected code: `src/interaction/sphInteraction.h`, `src/interaction/sphInteraction.cpp`, and CUDA owner-load collection and composition.
+Affected code includes SPHDEM solid force assembly and the host and CUDA
+wall reaction reduction.
 
-CPU, GPU, and Hybrid hold the newly evaluated world force **and world torque** in a per-LS-body array throughout the following solid interval. The fluid reaction is summed from the virtual particles once per acoustic interval, using each particle's lever arm at evaluation time.
+CPU, GPU and Hybrid evaluate the fluid reaction once at each acoustic
+start. `hydraulicLoads_` stores world force and torque per LS owner.
+The reduction uses each virtual sample's lever arm at evaluation time.
 
-`hydraulicLoads_` stores the held world force and torque per LS owner.
-Ordinary solid force assembly clears the LS particle accumulators and writes
-the raw Contact and Bond force and torque into them. `appliedLoads_` holds
-the sum of the mechanical and hydraulic loads after external-load controls.
-The solid half kicks read this applied force and torque.
-
-The fluid completes the new acoustic step before the first solid half kick.
-Its pressure and viscous reactions give the new hydraulic load. The solver
-combines it with the current LS particle accumulators, which hold the Contact
-and Bond results evaluated at the same solid pose. The
-`applySolidLoadControls()` hook receives that fresh combination for external
-force, damping and constraint projection. It may run twice at one solid time,
-so update persistent history on the ordinary solid schedule. Gravity enters
+The first DEM half kick uses the total already in the LS particle force
+and torque fields. At an acoustic boundary, that total still contains the
+preceding fluid reaction. After the drift, ordinary DEM assembly clears the
+fields, evaluates Contacts and Bonds, and adds the current fluid force and
+torque. The inherited `addLSParticleExternalForceAndTorque()` hook adds
+external forces and applies damping and constraints before the second half kick. They remain available for the next first half kick.
+Initialization assembles the starting load. Gravity enters velocity
 integration separately.
 
 | Mode | Wall reaction reduction |
 | --- | --- |
-| CPU | The host sums each owner's contiguous virtual-particle range. |
-| GPU | Device kernels sum sample forces and their moments about each owner. |
-| Hybrid | The GPU sums forces and moments about the uploaded LS reference positions and returns one force and torque per owner to the host. Each LS reference position is its torque origin, including for fixed walls. |
+| CPU | The host sums each owner's contiguous range. Each lever arm is the world sample position minus the LS owner position. |
+| GPU | The device rotates each sample's owner-local position by the owner's current orientation to obtain its world lever arm. |
+| Hybrid | The device subtracts the uploaded LS owner position from the world sample position and returns one force and torque per owner to the host. The uploaded position is the torque origin of each owner, including fixed walls. |
 
 The owner load buffer holds the reduced torque. Each wall sample keeps
 the reaction force used to form the moment.
 
 ## 3. Complete, consistently timed wall kinematics
 
-Affected code includes SPHDEM `advanceSolidStep` and the host and CUDA
-virtual-particle accumulation and projection.
+`SPHDEM::advanceCPU()` and `SPHDEM::advanceGPU()` sample wall-point
+velocities through the host and CUDA paths. Hybrid uses the same solid step
+as CPU and advances the fluid on the GPU.
 
 At an acoustic boundary, the solver refreshes virtual-particle positions and
 normals from the solid poses. The wall velocity supplied to the fluid remains
@@ -120,22 +118,27 @@ preceding interval and enter an explicit, lagged coupling update.
 
 ## 4. Hydraulic impulse over one acoustic interval
 
-Affected code: SPHDEM `beginSPHInterval`, the shared `advanceSPH` and
-`advanceSolidStep` sequences, and boundary force and torque accumulation.
+`SPHDEM::beginSPHInterval()` selects the host `advanceSPH()` overload for
+CPU or the CUDA overload for GPU and Hybrid. Both advance fluid by DKD
+and reduce wall force and torque before the solid entry points apply KDK.
 
-Let `H = N * delta_t` and let `F` be the fluid reaction collected from that leading SPH interval. Both solid velocity half kicks of every substep use that same hydraulic force:
+Let `H = N * delta_t` and let `F_new` be the fluid reaction collected
+from the leading SPH step. The first solid half kick reads the preceding
+assembled load, including its fluid contribution `F_prev`. The first
+post-drift force assembly adds `F_new`. All remaining solid half kicks in
+that interval use `F_new`:
 
 ```text
-fluid: DKD over H, collecting pressure and viscous wall reaction F
-solid: N * [K(delta_t/2, F), D(delta_t), K(delta_t/2, F)]
-I_solid = N * delta_t * F = H * F.
+fluid: DKD over H, collecting pressure and viscous wall reaction F_new
+solid: K(delta_t/2, F_prev), D(delta_t), K(delta_t/2, F_new)
+       followed by (N - 1) * [K(delta_t/2, F_new), D(delta_t), K(delta_t/2, F_new)]
+I_solid,fluid = delta_t/2 * F_prev + (H - delta_t/2) * F_new
 ```
 
-The fluid kick applies the opposite linear reaction. Solid integration
-accounts for the hydraulic impulse within its normal half kicks, including
-the corresponding torque. The equation describes the hydraulic contribution
-for unconstrained solids. Energy and angular momentum conservation,
-global accuracy and added-mass stability require separate analysis.
+The corresponding world torque follows the same half-kick timing. The
+equation describes the direct fluid contribution before external controls.
+For a changing reaction, the solid and fluid weight the previous and
+current forces differently at the interval boundary.
 
 ## 5. Retain computed-invalid-state information
 
@@ -261,12 +264,13 @@ Bond referencing a removed solid is rejected. Neither operation deletes SPH
 fluid particles. Their lifetime policy is outside this library.
 
 The next initialization preserves accepted virtual-wall samples for existing LS
-owners: local position, local normal and sample order remain fixed. Only new
-owners receive new samples. Sampling waits until the fluid container is nonempty;
-new owners use its current first particle as the world-lattice anchor. Movement
-of that anchor affects new sampling only. LS removal retains surviving samples
-in order and remaps owner indices. A legal explicit spacing or smoothing-length
-change invalidates the old discretization before the next initialization.
+owners: local position, local normal and sample order remain fixed. New LS
+owners receive samples on the same fixed world lattice when fluid is available.
+For spacing `s`, its sample origin is `(s/2, s/2, s/2)`. Subsequent sampling
+uses this origin regardless of fluid motion or insertion order. LS removal
+retains surviving samples in order and remaps owner indices. A legal explicit
+spacing or smoothing-length change invalidates the old discretization before
+the next initialization.
 
 World positions and normals are refreshed from each current rigid owner pose.
 The boundary hook updates active virtual-particle volumes during initialization.
@@ -279,10 +283,10 @@ The solver refreshes owner mappings, SPH neighborhoods, coupling references and
 current forces. Contact history is held fixed and Bond damage evolution is
 disabled during the zero-history-time force refresh. GPU and Hybrid upload
 the accepted host samples and fluid state, rebuild their searches and reduce
-the fluid reaction on the device. The mechanical refresh runs on the host.
-In GPU mode, refreshed LS kinematics and raw mechanical loads return to the
-device before composition and load controls. The new acoustic plan starts at
-the represented time. Generic cache preparation belongs here; event
+the fluid reaction on the device. The Contact and Bond refresh runs on the
+host. In GPU mode, the solver uploads the refreshed LS fields before adding
+the hydraulic contribution and applying load controls. The new acoustic
+plan starts at the represented time. Generic cache preparation belongs here; event
 definitions, convergence thresholds and archive timelines belong to applications.
 
 These operations intentionally alter the physical state or model. A pause at a
@@ -294,7 +298,7 @@ Use observation for inspection and reserve runtime mutation for physical edits.
 The regression suites cover:
 
 - `SPHCPUStateTest` / `SPHStateTest`: synchronized output, nested and throwing observers, and continuation under a fixed synchronization schedule;
-- `SPHCouplingTest`: held torque under rotation, changing-load reaction impulse with a known external-force budget, first-half-kick installation, complete wall kinematics, and non-mutating observations;
+- `SPHCouplingTest`: held torque under rotation, reaction impulse with a known external-force budget, reuse of the assembled load at the first half kick, complete wall kinematics, and non-mutating observations;
 - `SPHRobustnessTest`: invalid-rate latching, approaching particles crossing cells, boundary displacement, and extreme interval conversion.
 
 The CTest targets include `FunDEM.SPHState.CPU`, `FunDEM.SPHCoupling` and

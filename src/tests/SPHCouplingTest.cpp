@@ -3,7 +3,6 @@
 #include "interaction/sphInteraction.h"
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-#include "execution/cuda/integrationKernel.cuh"
 #include "execution/cuda/sphInteractionKernel.cuh"
 #endif
 
@@ -56,7 +55,6 @@ void testGroupedBoundaryLoads()
     VirtualParticleMotion coupling;
     coupling.initialize(virtualParticles, owners);
     FluidForceAndTorqueContainer loads;
-    AppliedLoadContainer applied;
     virtualParticles.host()[0].setForce({0.0, 1.0, 0.0});
     virtualParticles.host()[1].setForce({-2.0, 0.0, 0.0});
     virtualParticles.host()[2].setForce({4.0, 0.0, 0.0});
@@ -66,26 +64,25 @@ void testGroupedBoundaryLoads()
     owners.host()[1].setForce(baseForce);
     owners.host()[1].setTorque(baseTorque);
     coupling.collectForceAndTorque(virtualParticles, owners, loads);
-    composeSPHLoads(owners, loads, applied);
-    composeSPHLoads(owners, loads, applied);
-    const auto& appliedLoads = applied.host();
-    requireNear(appliedLoads[0].force_, {-1.0, 1.0, 0.0}, "Grouped loads must retain base force and add each sample once");
-    requireNear(appliedLoads[0].torque_, {0.0, 0.0, 3.0}, "Grouped samples must sum each owner's torques");
-    requireNear(appliedLoads[1].force_, baseForce, "An empty owner must retain its base force");
-    requireNear(appliedLoads[1].torque_, baseTorque, "An empty owner must retain its base torque");
-    requireNear(appliedLoads[2].force_, {4.0, 0.0, 0.0}, "Owner ranges must skip empty ranges");
-    requireNear(appliedLoads[2].torque_, {0.0, 4.0, 0.0}, "Torque must use the associated owner's position");
-    requireNear(owners.host()[0].force(), baseForce, "Composing loads must preserve raw mechanical force", 0.0);
-    requireNear(owners.host()[0].torque(), Vec3::zero(), "Composing loads must preserve raw mechanical torque", 0.0);
+    addSPHForceAndTorque(owners, loads);
+    const auto& particles = owners.host();
+    requireNear(particles[0].force(), {-1.0, 1.0, 0.0}, "Grouped loads must retain base force and add each sample once");
+    requireNear(particles[0].torque(), {0.0, 0.0, 3.0}, "Grouped samples must sum each owner's torques");
+    requireNear(particles[1].force(), baseForce, "An empty owner must retain its base force");
+    requireNear(particles[1].torque(), baseTorque, "An empty owner must retain its base torque");
+    requireNear(particles[2].force(), {4.0, 0.0, 0.0}, "Owner ranges must skip empty ranges");
+    requireNear(particles[2].torque(), {0.0, 4.0, 0.0}, "Torque must use the associated owner's position");
 
     virtualParticles.host()[0].setForce({1.0e20, 0.0, 0.0});
     virtualParticles.host()[1].setForce(Vec3::zero());
     coupling.collectForceAndTorque(virtualParticles, owners, loads);
-    composeSPHLoads(owners, loads, applied);
+    owners.host()[0].setForce(baseForce);
+    addSPHForceAndTorque(owners, loads);
     virtualParticles.host()[0].setForce(Vec3::zero());
     coupling.collectForceAndTorque(virtualParticles, owners, loads);
-    composeSPHLoads(owners, loads, applied);
-    requireNear(appliedLoads[0].force_, baseForce, "Replacing a dominant hydraulic force must restore the original base force", 0.0);
+    owners.host()[0].setForce(baseForce);
+    addSPHForceAndTorque(owners, loads);
+    requireNear(particles[0].force(), baseForce, "Replacing a dominant hydraulic force must restore the original base force", 0.0);
 }
 
 void testHeldWorldTorqueAndKDKBudget()
@@ -97,64 +94,62 @@ void testHeldWorldTorqueAndKDKBudget()
     VirtualParticleMotion coupling;
     coupling.initialize(virtualParticles, owners);
     FluidForceAndTorqueContainer loads;
-    AppliedLoadContainer applied;
-    virtualParticles.host()[0].setForce({0.0, 1.0, 0.0});
+    const Vec3 oldForce = Vec3::unitY();
+    virtualParticles.host()[0].setForce(oldForce);
     coupling.collectForceAndTorque(virtualParticles, owners, loads);
-    const auto oldLoads = loads.host();
 
     LSParticle& owner = owners.host()[0];
     const Real halfAngle = math::pi / 8.0;
     owner.setOrientation({std::cos(halfAngle), 0.0, 0.0, std::sin(halfAngle)});
-    composeSPHLoads(owners, loads, applied);
-    const ForceAndTorque initial = applied.host().front();
-    requireNear(initial.torque_, {0.0, 0.0, 1.0}, "A rotated owner must retain the last world torque until fluid refresh");
+    addSPHForceAndTorque(owners, loads);
+    const Vec3 oldTorque = owner.torque();
+    requireNear(oldTorque, Vec3::unitZ(), "A rotated owner must retain the last world torque until fluid refresh");
 
     constexpr int stepCount = 5;
     constexpr Real step = 0.01;
+    constexpr Real halfStep = 0.5 * step;
     constexpr Real interval = stepCount * step;
     const Vec3 externalForce{0.3, 0.0, 0.0};
-    // Refresh the acoustic reaction before the first solid half kick.
+    owner.addForce(externalForce);
+
+    // Refresh the fluid reaction while keeping the old load for the first solid kick.
+    const Vec3 newForce{0.0, 4.0, 0.0};
     virtualParticles.host()[0].setPosition(owner.position() + math::rotateUnit(owner.orientation(), virtualParticles.host()[0].localPosition()));
-    virtualParticles.host()[0].setForce({0.0, 4.0, 0.0});
+    virtualParticles.host()[0].setForce(newForce);
     coupling.collectForceAndTorque(virtualParticles, owners, loads);
-    const Vec3 newTorque = math::cross(virtualParticles.host()[0].position() - owner.position(), virtualParticles.host()[0].force());
-    SPHParticleContainer fluid;
-    fluid.host().emplace_back(Vec3::zero());
-    fluid.host()[0].setMass(3.0);
-    fluid.host()[0].setForce(-virtualParticles.host()[0].force());
-    fluid.host()[0].updatePosition(0.5 * interval);
-    fluid.host()[0].updateVelocity(Vec3::zero(), interval);
-    fluid.host()[0].updatePosition(0.5 * interval);
-    const auto assemble = [&]
-    {
-        composeSPHLoads(owners, loads, applied);
-        applied.host().front().force_ += externalForce;
-    };
-    const auto kick = [&]
-    {
-        const auto& load = applied.host().front();
-        owner.updateVelocityAndAngularVelocity(load.force_, load.torque_, Vec3::zero(), 0.5 * step);
-    };
-    assemble();
+    const Vec3 newTorque = math::cross(virtualParticles.host()[0].position() - owner.position(), newForce);
+    require(math::norm(newTorque - oldTorque) > 0.1, "The fixture must change the fluid torque");
+
+    SPHParticleContainer fluidParticles;
+    fluidParticles.host().emplace_back(Vec3::zero());
+    auto& fluid = fluidParticles.host().front();
+    fluid.setMass(3.0);
+    fluid.setForce(-newForce);
+    fluid.updatePosition(0.5 * interval);
+    fluid.updateVelocity(Vec3::zero(), interval);
+    fluid.updatePosition(0.5 * interval);
     for (int index = 0; index < stepCount; ++index)
     {
-        kick();
+        owner.updateVelocityAndAngularVelocity(Vec3::zero(), halfStep);
         owner.updatePositionAndOrientation(step);
-        assemble();
-        kick();
+        if (index == 0)
+            requireNear(owner.position(), step * halfStep * owner.inverseMass() * (oldForce + externalForce),
+                        "The first solid drift must follow the old load");
+        owner.setForce(Vec3::zero());
+        owner.setTorque(Vec3::zero());
+        addSPHForceAndTorque(owners, loads);
+        owner.addForce(externalForce);
+        owner.updateVelocityAndAngularVelocity(Vec3::zero(), halfStep);
     }
-    requireNear(owner.velocity() / owner.inverseMass(),
-                interval * (virtualParticles.host()[0].force() + externalForce),
-                "Held KDK loads must match the full fluid reaction without duplicating external impulse");
-    requireNear(fluid.host()[0].mass() * fluid.host()[0].velocity() + owner.velocity() / owner.inverseMass(),
-                interval * externalForce, "Fluid DKD and solid KDK kicks must exchange equal and opposite momentum");
-    requireNear(3.0 * owner.angularVelocity(), interval * newTorque, "Every solid half kick must use the same held world torque");
-    require(math::norm(newTorque - initial.torque_) > 0.1, "The fixture must change the fluid torque");
-
-    loads.host() = oldLoads;
-    composeSPHLoads(owners, loads, applied);
-    requireNear(applied.host().front().force_, initial.force_, "Restoring coupling state must restore the held force");
-    requireNear(applied.host().front().torque_, initial.torque_, "Restoring coupling state must restore the held torque");
+    const Vec3 momentum = owner.velocity() / owner.inverseMass();
+    requireNear(momentum, halfStep * oldForce + (interval - halfStep) * newForce + interval * externalForce,
+                "The solid must use the old load for its first half kick and the new load for the remaining kicks");
+    const Vec3 fluidMomentum = fluid.mass() * fluid.velocity();
+    requireNear(fluidMomentum, -interval * newForce, "The fluid DKD step must receive the full acoustic impulse");
+    requireNear(fluidMomentum + momentum, interval * externalForce + halfStep * (oldForce - newForce),
+                "The linear impulse budget must include the acoustic boundary half-step difference");
+    requireNear(3.0 * owner.angularVelocity(), halfStep * oldTorque + (interval - halfStep) * newTorque,
+                "The first half kick must use the old world torque and the remaining kicks must use the refreshed torque");
 }
 
 class forcedBoundarySolver : public SPHDEM
@@ -163,14 +158,14 @@ public:
     explicit forcedBoundarySolver(executionMode mode = executionMode::CPU) : SPHDEM(mode) { setSPHBoundaryMotionExpected(true); }
     Vec3 externalForce_{Vec3::zero()};
 protected:
-    void applySolidLoadControls(const LSParticleContainer::host_container_type&, std::vector<ForceAndTorque>& loads) override
+    void addLSParticleExternalForceAndTorque(LSParticleContainer::host_container_type& owners) override
     {
-        for (auto& load : loads)
-            load.force_ += externalForce_;
+        for (auto& owner : owners)
+            owner.addForce(externalForce_);
     }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-    void applySolidLoadControls(LSParticle::device_type owners, cudaStream_t stream) override
+    void addLSParticleExternalForceAndTorque(LSParticle::device_type owners, cudaStream_t stream) override
     {
         if (externalForce_ == Vec3::zero() || owners.size_ == 0)
             return;
@@ -340,6 +335,29 @@ void requireOriginalSystem(SPHDEM& reference, SPHDEM& appended)
     }
 }
 
+void testAlignedSPHBlock()
+{
+    SPHDEM simulation{executionMode::CPU};
+    constexpr Real spacing = 0.125;
+    simulation.setSPHProperties(spacing, 1.3 * spacing, 1000.0, 0.0);
+    const Vec3 velocity{0.125, -0.25, 0.5};
+    const int first = simulation.addSPHBlock({0.124, 0.1875, -0.1875}, {2, 3, 1}, velocity);
+    const int second = simulation.addSPHBlock({-0.0625, -0.011, 0.3125}, {1, 1, 1}, velocity);
+    const auto& particles = simulation.SPHParticles().host();
+    require(first == 0 && second == 6 && particles.size() == 7, "Snapping an SPH block must preserve the requested counts and append indices");
+    for (int y = 0; y < 3; ++y)
+    {
+        for (int x = 0; x < 2; ++x)
+        {
+            const Vec3 expected{0.1875 + x * spacing, 0.3125 + y * spacing, -0.1875};
+            requireNear(particles[2 * y + x].position(), expected, "SPH block centers must follow the nearest world grid boundary", 0.0);
+        }
+    }
+    requireNear(particles.back().position(), {-0.0625, 0.0625, 0.4375}, "SPH block boundary ties must round away from zero", 0.0);
+    for (const auto& particle : particles)
+        requireNear(particle.velocity(), velocity, "Snapping an SPH block must preserve its initial velocity", 0.0);
+}
+
 void testIncrementalVirtualParticles(executionMode mode)
 {
     SPHDEM reference{mode};
@@ -354,7 +372,11 @@ void testIncrementalVirtualParticles(executionMode mode)
         appended.step();
     }
     const auto evolved = currentState(appended);
-    require(math::norm(evolved.fluid.front().position() - Vec3{0.0, 0.0, 0.055}) > 1.0e-12, "Boundary regression must move the fluid lattice anchor before the event refresh");
+    const Real spacing = appended.SPHSpacing();
+    const Real fluidCell = evolved.fluid.front().position().z / spacing - 0.5;
+    require(math::norm(evolved.fluid.front().position() - Vec3{0.0, 0.0, 0.055}) > 1.0e-12 &&
+                std::abs(fluidCell - std::round(fluidCell)) > 0.1,
+            "Boundary regression must displace the first fluid particle and keep it off the world sampling lattice");
     require(std::abs(evolved.owners.front().orientation().z) > 1.0e-12, "Boundary regression must rotate the original LS owner before the event refresh");
     reference.prepareRuntimeMutation();
     appended.prepareRuntimeMutation();
@@ -371,7 +393,13 @@ void testIncrementalVirtualParticles(executionMode mode)
     requireSamplePrefix(initial, extended);
     require(extended.size() > initial.size(), "A newly added LS owner did not receive virtual boundary particles");
     for (std::size_t index = initial.size(); index < extended.size(); ++index)
-        require(extended[index].ownerLSParticleIndex() == 1, "Incremental generation duplicated a previously sampled LS owner");
+    {
+        const auto& particle = extended[index];
+        require(particle.ownerLSParticleIndex() == 1, "Incremental generation duplicated a previously sampled LS owner");
+        const Vec3 cell = particle.position() / spacing - Vec3{0.5, 0.5, 0.5};
+        requireNear(cell, {std::round(cell.x), std::round(cell.y), std::round(cell.z)},
+                    "A new LS owner must use fixed world half-spacing even after the first fluid particle moves");
+    }
     requireWorldVirtualParticles(appended);
     requireOriginalSystem(reference, appended);
     for (int step = 0; step < 3; ++step)
@@ -431,8 +459,8 @@ void testBoundaryRetryAndOwnerRemoval(executionMode mode)
     tiny.setMaterial(simulation.materials(), 0);
     tiny.setGeometry(simulation.geometries(), geometry);
     tiny.setInfiniteMass();
-    const Vec3 fluidOrigin = simulation.SPHParticles().host().front().position();
-    tiny.setPosition(fluidOrigin + Vec3{0.111, 0.1, 0.1});
+    const Vec3 worldSample = simulation.SPHSpacing() * Vec3{5.5, 5.5, 7.5};
+    tiny.setPosition(worldSample + Vec3{0.01, 0.0, 0.0});
     simulation.addLSParticle(tiny);
     bool rejected = false;
     try
@@ -446,7 +474,7 @@ void testBoundaryRetryAndOwnerRemoval(executionMode mode)
     require(rejected, "A new owner missing every SPH sampling grid point must reject initialization");
     const auto failed = simulation.virtualParticles().host();
     requireSamplePrefix(original, failed);
-    simulation.setLSParticlePosition(2, fluidOrigin + Vec3{0.1004, 0.1, 0.1});
+    simulation.setLSParticlePosition(2, worldSample + Vec3{0.0004, 0.0, 0.0});
     simulation.initialize();
     const auto accepted = currentVirtualParticles(simulation);
     requireSamplePrefix(failed, accepted);
@@ -530,7 +558,7 @@ void testFluidLoadsBeforeExternalLoads(executionMode mode)
         std::vector<ForceAndTorque> inputLoads_;
 
     protected:
-        void applySolidLoadControls(const LSParticleContainer::host_container_type& owners, std::vector<ForceAndTorque>& loads) override
+        void addLSParticleExternalForceAndTorque(LSParticleContainer::host_container_type& owners) override
         {
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
             // Inspect individual GPU reactions only in this fixture. The
@@ -538,41 +566,37 @@ void testFluidLoadsBeforeExternalLoads(executionMode mode)
             if (mode() == executionMode::Hybrid)
                 mutableVirtualParticles().copyDeviceFieldToHost<pointMass::forceField>(gpuStream());
 #endif
-            const auto& owner = owners.front();
-            requireNear(owner.force(), Vec3::zero(), "The control hook must see raw mechanical force separately", 0.0);
-            requireNear(owner.torque(), Vec3::zero(), "The control hook must see raw mechanical torque separately", 0.0);
+            auto& owner = owners.front();
             ForceAndTorque hydraulic;
             for (const auto& wallParticle : virtualParticles().host())
             {
                 hydraulic.force_ += wallParticle.force();
                 hydraulic.torque_ += math::cross(wallParticle.position() - owner.position(), wallParticle.force());
             }
-            loads.front() = addExternal(loads.front(), hydraulic);
+            const auto assembled = addExternal({owner.force(), owner.torque()}, hydraulic);
+            owner.setForce(assembled.force_);
+            owner.setTorque(assembled.torque_);
         }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-        void applySolidLoadControls(LSParticle::device_type owners, cudaStream_t stream) override
+        void addLSParticleExternalForceAndTorque(LSParticle::device_type owners, cudaStream_t stream) override
         {
             const auto& deviceVirtualParticles = virtualParticles();
             const auto count = deviceVirtualParticles.deviceSize();
             require(count > 0, "An external-load regression requires sampled GPU boundaries.");
             std::vector<Vec3> forces(count), positions(count);
             Vec3 ownerPosition;
-            ForceAndTorque input, mechanical;
+            ForceAndTorque input;
             const auto copy = [stream](Vec3* destination, const Vec3* source, std::size_t size, cudaMemcpyKind kind)
             {
                 host_device_detail::checkCuda(cudaMemcpyAsync(destination, source, size * sizeof(Vec3), kind, stream), "external-load regression copy");
             };
             copy(&input.force_, owners.force_, 1, cudaMemcpyDeviceToHost);
             copy(&input.torque_, owners.torque_, 1, cudaMemcpyDeviceToHost);
-            copy(&mechanical.force_, LSParticles().device<rigidBody::forceField>(), 1, cudaMemcpyDeviceToHost);
-            copy(&mechanical.torque_, LSParticles().device<rigidBody::torqueField>(), 1, cudaMemcpyDeviceToHost);
             copy(&ownerPosition, owners.position_, 1, cudaMemcpyDeviceToHost);
             copy(forces.data(), deviceVirtualParticles.device<pointMass::forceField>(), count, cudaMemcpyDeviceToHost);
             copy(positions.data(), deviceVirtualParticles.device<pointMass::positionField>(), count, cudaMemcpyDeviceToHost);
             host_device_detail::synchronize(stream);
-            requireNear(mechanical.force_, Vec3::zero(), "The GPU control hook must leave raw mechanical force untouched", 0.0);
-            requireNear(mechanical.torque_, Vec3::zero(), "The GPU control hook must leave raw mechanical torque untouched", 0.0);
 
             ForceAndTorque hydraulic;
             for (std::size_t index = 0; index < count; ++index)
@@ -607,14 +631,14 @@ void testFluidLoadsBeforeExternalLoads(executionMode mode)
 
     simulation.step(2);
     require(simulation.stepsUntilSynchronized() == 1, "The two-step interval must still have one solid step to complete.");
-    require(simulation.inputLoads_.size() == 3, "An acoustic refresh and the right solid endpoint must each assemble external loads.");
-    const auto refreshed = simulation.inputLoads_[1];
+    require(simulation.inputLoads_.size() == 2, "The first step of an acoustic interval must assemble external loads once at the right endpoint.");
+    const auto refreshed = simulation.inputLoads_.back();
     require(math::norm(refreshed.force_ - initial.force_) > math::defaultTolerance, "The fixture must change the hydraulic force at the acoustic refresh.");
-    requireNear(simulation.inputLoads_.back().force_, refreshed.force_, "The right endpoint must reuse the refreshed fluid force.");
-    requireNear(simulation.inputLoads_.back().torque_, refreshed.torque_, "The right endpoint must reuse the refreshed fluid torque.");
 
     simulation.step();
-    require(simulation.inputLoads_.size() == 4, "An interior solid step must assemble external loads only at the right endpoint.");
+    require(simulation.inputLoads_.size() == 3, "An interior solid step must assemble external loads once at the right endpoint.");
+    requireNear(simulation.inputLoads_.back().force_, refreshed.force_, "The interior step must reuse the current fluid force.");
+    requireNear(simulation.inputLoads_.back().torque_, refreshed.torque_, "The interior step must reuse the current fluid torque.");
     const auto verify = [&](const solver&)
     {
         const auto& owner = simulation.LSParticles().host().front();
@@ -623,7 +647,7 @@ void testFluidLoadsBeforeExternalLoads(executionMode mode)
     };
     simulation.observeCurrentState(verify);
     simulation.observeCurrentState(verify);
-    require(simulation.inputLoads_.size() == 4, "Observing the solver must not reapply external loads.");
+    require(simulation.inputLoads_.size() == 3, "Observing the solver must not reapply external loads.");
 }
 
 void testVirtualParticleEndpointKinematics([[maybe_unused]] executionMode mode)
@@ -786,6 +810,9 @@ void testCoupledMomentumAndObservations(executionMode mode, Real dynamicViscosit
     configureBoundary(observed, true, false, false, dynamicViscosity);
     const auto initial = currentState(uninterrupted);
     const Vec3 initialWallForce = initial.owners[0].force();
+    auto previousOwner = initial.owners[0];
+    const Real stepSize = uninterrupted.timeStep();
+    const Real halfStep = 0.5 * stepSize;
     bool loadChanged = false;
     for (int acoustic = 0; acoustic < 3; ++acoustic)
     {
@@ -821,9 +848,20 @@ void testCoupledMomentumAndObservations(executionMode mode, Real dynamicViscosit
         }
         const auto reference = currentState(uninterrupted);
         const auto actual = currentState(observed);
-        requireNear(reference.momentum, initial.momentum + uninterrupted.time() * uninterrupted.externalForce_, "A real acoustic interval must match the combined fluid/solid momentum budget", 1.0e-8);
+        const auto& owner = reference.owners[0];
+        const Real interval = steps * stepSize;
+        const Vec3 solidImpulse = halfStep * previousOwner.force() + (interval - halfStep) * owner.force();
+        const Vec3 drift = interval * previousOwner.velocity()
+            + halfStep * interval * owner.inverseMass() * (previousOwner.force() + (steps - 1) * owner.force());
+        requireNear(owner.velocity() - previousOwner.velocity(), owner.inverseMass() * solidImpulse,
+                    "The real solid kicks must switch to the refreshed load after the first drift");
+        requireNear(owner.position() - previousOwner.position(), drift, "The real solid drift must reflect both endpoint loads");
+        const Vec3 boundaryImpulse = halfStep * (initialWallForce - owner.force());
+        requireNear(reference.momentum, initial.momentum + uninterrupted.time() * uninterrupted.externalForce_ + boundaryImpulse,
+                    "The real acoustic momentum budget must include the half-step difference in boundary loads", 1.0e-8);
         requireSameState(reference, actual, "Observation cadence must preserve coupled fluid and solid trajectories");
-        loadChanged = loadChanged || math::norm(reference.owners[0].force() - initialWallForce) > 1.0e-6;
+        loadChanged = loadChanged || math::norm(owner.force() - initialWallForce) > 1.0e-6;
+        previousOwner = owner;
     }
     require(loadChanged, "Coupled momentum test must include transient wall loads");
 }
@@ -935,7 +973,7 @@ void testAcceleratedCurrentTimeState(executionMode mode)
 }
 
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-void testDeviceHeldTorqueAndKDKBudget()
+void testDeviceHeldTorqueAndInPlaceLoads()
 {
     LSParticleContainer owners;
     owners.setUseDevice(true);
@@ -945,75 +983,31 @@ void testDeviceHeldTorqueAndKDKBudget()
     owners.host()[0].setForce(baseForce);
     owners.host()[0].setTorque(baseTorque);
     FluidForceAndTorqueContainer loads;
-    AppliedLoadContainer applied;
     virtualParticleContainer virtualParticles;
     virtualParticles.setUseDevice(true);
     virtualParticles.host().emplace_back(Vec3::unitX(), Vec3::unitX(), 1.0, 0);
-    virtualParticles.host()[0].setForce({0.0, 1.0, 0.0});
+    virtualParticles.host()[0].setForce(Vec3::unitY());
     owners.copyHostToDeviceAsync();
     virtualParticles.copyHostToDeviceAsync();
     cuda::launchCollectSPHHydraulicLoads(virtualParticles, owners, loads);
     const Real halfAngle = math::pi / 8.0;
     owners.host()[0].setOrientation({std::cos(halfAngle), 0.0, 0.0, std::sin(halfAngle)});
     owners.copyHostFieldToDeviceAsync<rigidBody::orientationField>();
-    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
-    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
-    owners.copyDeviceToHostAsync();
-    applied.copyDeviceToHostAsync();
-    host_device_detail::synchronize(nullptr);
-    requireNear(applied.host().front().force_, baseForce + Vec3::unitY(), "GPU must preserve the base and apply the hydraulic load once");
-    requireNear(applied.host().front().torque_, baseTorque + Vec3::unitZ(), "GPU must hold world torque while owner orientation changes");
-    requireNear(owners.host()[0].force(), baseForce, "GPU load composition must preserve raw mechanical force", 0.0);
-    requireNear(owners.host()[0].torque(), baseTorque, "GPU load composition must preserve raw mechanical torque", 0.0);
-    const virtualParticleContainer emptyVirtualParticles;
-    cuda::launchCollectSPHHydraulicLoads(emptyVirtualParticles, owners, loads);
-    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
-    applied.copyDeviceToHost();
-    requireNear(applied.host().front().force_, baseForce, "GPU must clear previous hydraulic force when no wall samples remain");
-    requireNear(applied.host().front().torque_, baseTorque, "GPU must preserve the base torque when no wall samples remain");
-    owners.host()[0].setForce(Vec3::zero());
-    owners.host()[0].setTorque(Vec3::zero());
+    cuda::launchAddSPHForceAndTorque(owners, loads);
+    owners.copyDeviceToHost();
+    requireNear(owners.host()[0].force(), baseForce + Vec3::unitY(), "GPU must add the hydraulic load to the base force");
+    requireNear(owners.host()[0].torque(), baseTorque + Vec3::unitZ(), "GPU must hold world torque while owner orientation changes");
+
+    owners.host()[0].setForce(baseForce);
+    owners.host()[0].setTorque(baseTorque);
     owners.copyHostFieldToDeviceAsync<rigidBody::forceField>();
     owners.copyHostFieldToDeviceAsync<rigidBody::torqueField>();
-    virtualParticles.host()[0].setForce({0.0, 4.0, 0.0});
-    virtualParticles.copyHostFieldToDeviceAsync<pointMass::forceField>();
-    cuda::launchCollectSPHHydraulicLoads(virtualParticles, owners, loads);
-    cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
-
-    SPHParticleContainer fluid;
-    fluid.setUseDevice(true);
-    fluid.host().emplace_back(Vec3::zero());
-    fluid.host()[0].setMass(3.0);
-    fluid.host()[0].setForce({0.0, -4.0, 0.0});
-    fluid.copyHostToDeviceAsync();
-    constexpr int stepCount = 5;
-    constexpr Real step = 0.01;
-    constexpr Real interval = stepCount * step;
-    cuda::launchIntegrateSPHPosition(fluid, 0.5 * interval);
-    cuda::launchIntegrateSPHVelocity(fluid, Vec3::zero(), interval);
-    cuda::launchIntegrateSPHPosition(fluid, 0.5 * interval);
-    const auto kick = [&]
-    {
-        auto view = cuda::detail::makeIntegrationDeviceView(owners);
-        view.force_ = applied.device<ForceAndTorque::forceField>();
-        view.torque_ = applied.device<ForceAndTorque::torqueField>();
-        cuda::detail::launchVelocityAndAngularVelocityIntegration(view, Vec3::zero(), 0.5 * step, static_cast<int>(owners.deviceSize()), nullptr);
-    };
-    for (int index = 0; index < stepCount; ++index)
-    {
-        kick();
-        cuda::launchPositionAndOrientationIntegration(owners, step);
-        cuda::launchComposeSPHLoads(owners, loads, applied, nullptr);
-        kick();
-    }
-    owners.copyDeviceToHostAsync();
-    fluid.copyDeviceToHostAsync();
-    host_device_detail::synchronize(nullptr);
-    const Vec3 newTorque = math::cross(math::rotateUnit({std::cos(halfAngle), 0.0, 0.0, std::sin(halfAngle)}, Vec3::unitX()), Vec3{0.0, 4.0, 0.0});
-    requireNear(2.0 * owners.host()[0].velocity(), interval * Vec3{0.0, 4.0, 0.0}, "GPU KDK must use the refreshed load from its first half kick");
-    requireNear(3.0 * owners.host()[0].angularVelocity(), interval * newTorque, "GPU KDK must hold the evaluated world torque while the owner rotates");
-    requireNear(fluid.host()[0].mass() * fluid.host()[0].velocity() + 2.0 * owners.host()[0].velocity(), Vec3::zero(),
-                "GPU fluid DKD and solid KDK must exchange equal and opposite momentum");
+    const virtualParticleContainer emptyVirtualParticles;
+    cuda::launchCollectSPHHydraulicLoads(emptyVirtualParticles, owners, loads);
+    cuda::launchAddSPHForceAndTorque(owners, loads);
+    owners.copyDeviceToHost();
+    requireNear(owners.host()[0].force(), baseForce, "GPU must clear the previous hydraulic force when no wall samples remain");
+    requireNear(owners.host()[0].torque(), baseTorque, "GPU must preserve the base torque when no wall samples remain");
 }
 
 void testRotatingBoundaryBackendParity(executionMode mode)
@@ -1022,7 +1016,7 @@ void testRotatingBoundaryBackendParity(executionMode mode)
     SPHDEM device{mode};
     configureBoundary(reference, true, true);
     configureBoundary(device, true, true);
-    const Vec3 initialMomentum = momentum(reference);
+    const auto initial = currentState(device);
     for (int acoustic = 0; acoustic < 2; ++acoustic)
     {
         const int steps = reference.SPHStepInterval();
@@ -1048,7 +1042,9 @@ void testRotatingBoundaryBackendParity(executionMode mode)
             }
         }
         device.observeCurrentState([](const solver&) {});
-        requireNear(momentum(device), initialMomentum, "Device acoustic boundary must conserve linear momentum", 1.0e-8);
+        const Vec3 boundaryImpulse = 0.5 * device.timeStep() * (initial.owners[0].force() - device.LSParticles().host()[0].force());
+        requireNear(momentum(device), initial.momentum + boundaryImpulse,
+                    "Device boundary momentum must include the acoustic half-step difference", 1.0e-8);
         requireNear(device.LSParticles().host()[0].angularVelocity(),
                     reference.LSParticles().host()[0].angularVelocity(),
                     "Rotating finite-mass boundary angular velocity must agree across backends",
@@ -1073,6 +1069,7 @@ int main()
         testCoupledMomentumAndObservations(executionMode::CPU, 0.2);
         testCoupledSolveContinuation(executionMode::CPU);
         testAcceleratedCurrentTimeState(executionMode::CPU);
+        testAlignedSPHBlock();
         testIncrementalVirtualParticles(executionMode::CPU);
         testLateFluidVirtualParticles(executionMode::CPU);
         testBoundaryRetryAndOwnerRemoval(executionMode::CPU);
@@ -1084,7 +1081,7 @@ int main()
         testCompleteEndpointAcceleration(executionMode::Hybrid);
         testPrescribedEndpointAcrossObservation(executionMode::GPU);
         testPrescribedEndpointAcrossObservation(executionMode::Hybrid);
-        testDeviceHeldTorqueAndKDKBudget();
+        testDeviceHeldTorqueAndInPlaceLoads();
         testCoupledMomentumAndObservations(executionMode::GPU);
         testCoupledMomentumAndObservations(executionMode::Hybrid);
         testCoupledMomentumAndObservations(executionMode::GPU, 0.2);

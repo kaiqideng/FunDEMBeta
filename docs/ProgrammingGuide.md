@@ -276,18 +276,16 @@ separately. See the
 [SPH physical-state contract](../src/solver/README.md#restoring-represented-time-sph-physical-state)
 before implementing a frontend.
 
-In a derived `SPHDEM` solver, use `applySolidLoadControls()` to add external
-forces and torques, then apply damping and constraints to the combined load.
-The host overload receives the const LS particle container and a mutable
-`std::vector<fundem::ForceAndTorque>&`. Use the particles for kinematics and the vector
-for force and torque. CPU and Hybrid use this overload. The GPU overload
-receives an LS device view whose force and torque pointers refer to the
-applied buffers. Launch device controls on the supplied stream.
+A derived `SPHDEM` solver uses the inherited
+`addLSParticleExternalForceAndTorque()` hooks. The solver assembles Contact,
+Bond and fluid loads before calling the hook. Add external loads, damping
+and constraints directly to the LS particle fields. CPU and Hybrid use the
+mutable host particle container. GPU uses the LS device view and supplied
+stream.
 
-An acoustic refresh runs the hook again using the current Contact and Bond
-forces on the LS particles and the new hydraulic reaction. Keep the hook
-a load evaluation: update persistent history on the accepted step schedule.
-Synchronized observations present the applied solid force and torque.
+Initialization and ordinary DEM force evaluations call the hook. The fluid
+update alone refreshes the held reaction. Synchronized observations read
+the latest assembled force and torque from the LS particles.
 [SPH load assembly](../src/solver/README.md#force-assembly-order)
 shows the full order.
 

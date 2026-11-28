@@ -134,18 +134,27 @@ The shared SPH formulas are split intentionally:
 - wall reaction from each fluid acceleration contribution;
 - acoustic/advection time-step limits.
 
-CPU loops and CUDA kernels compose these functions in the same order. The physical support remains `2h` while the search radius can include a displacement skin. The solver reuses the search while the maximum displacement stays within half the skin and rebuilds it as needed. The same per-particle diagnostic rules feed the host and CUDA reductions. [Shared SPH state](../interaction/sphInteraction.h)
+The CPU and CUDA backends expose the same two force stages.
+`updateSPHViscousForce()` stores the viscous force on fluid particles and
+the corresponding wall reaction at advection preparation.
+`updateSPHPressureForce()` starts from those stored forces and adds the
+pressure contributions at each acoustic midpoint. Both stages use the
+shared fluid and wall pair formulas.
+
+The physical support remains `2h`. The solver reuses the neighbor search
+while the maximum displacement stays within half the search skin. The same
+per-particle diagnostic rules feed the host and CUDA reductions.
+[Shared SPH state](../interaction/sphInteraction.h)
 
 The fluid advances with drift–kick–drift (DKD), and solid DEM uses
 kick–drift–kick (KDK). The solver chooses the acoustic duration before the
 fluid update so each required observation uses a synchronized endpoint.
 Each acoustic update aggregates virtual-wall reactions
-into one world-frame force and torque per LS body. The solver combines the
-Contact and Bond force and torque with the fluid force and torque before
-applying external loads, damping and constraints. This order applies during
-ordinary solid force assembly and when a new acoustic interval refreshes the
-fluid force and torque ahead of the first solid kick. CPU and Hybrid assemble solid loads on the host. GPU assembles
-them on the device.
+into one world-frame force and torque per LS body. The first solid half kick
+uses the previously assembled load. After drift, the solid force assembly
+adds the current fluid force and torque to the Contact and Bond loads, then
+applies external loads, damping and constraints. CPU and Hybrid assemble
+solid loads on the host. GPU assembles them on the device.
 
 The optional `math::periodicDomain` in `FluidInteractionParameters` supplies
 minimum-image separations for fluid and virtual-wall terms. Shared

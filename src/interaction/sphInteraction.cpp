@@ -347,8 +347,7 @@ void updateSPHDensity(const FluidNeighborhood& neighbors, SPHParticleContainer& 
     }
 }
 
-template <bool PressureStage>
-static void updateSPHForceAndBoundaryForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
+void updateSPHViscousForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
 {
     auto& particleHost = particles.host();
     auto& wallHost = virtualParticles.host();
@@ -360,10 +359,7 @@ static void updateSPHForceAndBoundaryForce(const FluidNeighborhood& neighbors, S
     for (int wallIndex = 0; wallIndex < wallCount; ++wallIndex)
     {
         virtualParticle& wall = wallHost[wallIndex];
-        if constexpr (PressureStage)
-            wall.setForce(wall.priorForce());
-        else
-            wall.setPriorForce(Vec3::zero());
+        wall.setPriorForce(Vec3::zero());
     }
 
     const auto& periodicDomain = parameters.periodicDomain_;
@@ -378,55 +374,84 @@ static void updateSPHForceAndBoundaryForce(const FluidNeighborhood& neighbors, S
         const Vec3& position = particle.position();
         const Vec3& velocity = particle.velocity();
         const Real density = particle.density();
-        const Real pressure = PressureStage ? particle.pressure() : 0.0;
         Vec3 acceleration = Vec3::zero();
 
         for (const int neighborIndex : neighbors.fluidNeighbors(particleIndex))
         {
             const SPHParticle& neighbor = particleHost[neighborIndex];
             const Vec3 neighborPosition = periodicDomain.imagePosition(neighbor.position(), position);
-            if constexpr (PressureStage)
-                acceleration += execution::calculateFluidPressureAcceleration(
-                    position, velocity, density, pressure, neighborPosition, neighbor.velocity(), neighbor.density(), neighbor.pressure(),
-                    mass, parameters.referenceDensity_, smoothingLength, parameters.soundSpeed_);
-            else
-                acceleration += execution::calculateFluidViscousAcceleration(
-                    position, velocity, density, neighborPosition, neighbor.velocity(), neighbor.density(), mass, parameters.dynamicViscosity_, smoothingLength);
+            acceleration += execution::calculateFluidViscousAcceleration(
+                position, velocity, density, neighborPosition, neighbor.velocity(), neighbor.density(), mass, parameters.dynamicViscosity_, smoothingLength);
         }
 
         for (const int neighborIndex : neighbors.wallNeighbors(particleIndex))
         {
             virtualParticle& wall = wallHost[neighborIndex];
             const Vec3 wallPosition = periodicDomain.imagePosition(wall.position(), position);
-            Vec3 wallAcceleration;
-            if constexpr (PressureStage)
-                wallAcceleration = execution::calculateWallPressureAcceleration(
-                    position, velocity, density, pressure, wallPosition, wall.normal(), wall.velocity(), wall.acceleration(), wall.volume(),
-                    parameters.referenceDensity_, smoothingLength, parameters.soundSpeed_, parameters.gravity_);
-            else
-                wallAcceleration = execution::calculateWallViscousAcceleration(
-                    position, velocity, density, wallPosition, wall.velocity(), wall.volume(), parameters.dynamicViscosity_, smoothingLength);
+            const Vec3 wallAcceleration = execution::calculateWallViscousAcceleration(
+                position, velocity, density, wallPosition, wall.velocity(), wall.volume(), parameters.dynamicViscosity_, smoothingLength);
 
             acceleration += wallAcceleration;
-            Vec3& wallReaction = PressureStage ? wall.*pointMass::forceField::member : wall.*virtualParticle::priorForceField::member;
-            addAtomic(wallReaction, execution::calculateWallForce(mass, wallAcceleration));
+            addAtomic(wall.*virtualParticle::priorForceField::member, execution::calculateWallForce(mass, wallAcceleration));
         }
 
-        if constexpr (PressureStage)
-            particle.setForce(particle.priorForce() + mass * acceleration);
-        else
-            particle.setPriorForce(mass * acceleration);
+        particle.setPriorForce(mass * acceleration);
     }
 }
 
-void updateSPHPriorForceAndBoundaryForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
+void updateSPHPressureForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
 {
-    updateSPHForceAndBoundaryForce<false>(neighbors, particles, virtualParticles, parameters);
-}
+    auto& particleHost = particles.host();
+    auto& wallHost = virtualParticles.host();
+    const int particleCount = static_cast<int>(particleHost.size());
+    const int wallCount = static_cast<int>(wallHost.size());
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (wallCount >= parallelParticleThreshold)
+#endif
+    for (int wallIndex = 0; wallIndex < wallCount; ++wallIndex)
+    {
+        virtualParticle& wall = wallHost[wallIndex];
+        wall.setForce(wall.priorForce());
+    }
 
-void updateSPHPressureForceAndBoundaryForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
-{
-    updateSPHForceAndBoundaryForce<true>(neighbors, particles, virtualParticles, parameters);
+    const auto& periodicDomain = parameters.periodicDomain_;
+    const Real mass = parameters.particleMass_;
+    const Real smoothingLength = parameters.smoothingLength_;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
+#endif
+    for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
+    {
+        SPHParticle& particle = particleHost[particleIndex];
+        const Vec3& position = particle.position();
+        const Vec3& velocity = particle.velocity();
+        const Real density = particle.density();
+        const Real pressure = particle.pressure();
+        Vec3 acceleration = Vec3::zero();
+
+        for (const int neighborIndex : neighbors.fluidNeighbors(particleIndex))
+        {
+            const SPHParticle& neighbor = particleHost[neighborIndex];
+            const Vec3 neighborPosition = periodicDomain.imagePosition(neighbor.position(), position);
+            acceleration += execution::calculateFluidPressureAcceleration(
+                position, velocity, density, pressure, neighborPosition, neighbor.velocity(), neighbor.density(), neighbor.pressure(),
+                mass, parameters.referenceDensity_, smoothingLength, parameters.soundSpeed_);
+        }
+
+        for (const int neighborIndex : neighbors.wallNeighbors(particleIndex))
+        {
+            virtualParticle& wall = wallHost[neighborIndex];
+            const Vec3 wallPosition = periodicDomain.imagePosition(wall.position(), position);
+            const Vec3 wallAcceleration = execution::calculateWallPressureAcceleration(
+                position, velocity, density, pressure, wallPosition, wall.normal(), wall.velocity(), wall.acceleration(), wall.volume(),
+                parameters.referenceDensity_, smoothingLength, parameters.soundSpeed_, parameters.gravity_);
+
+            acceleration += wallAcceleration;
+            addAtomic(wall.*pointMass::forceField::member, execution::calculateWallForce(mass, wallAcceleration));
+        }
+
+        particle.setForce(particle.priorForce() + mass * acceleration);
+    }
 }
 
 void integrateSPHVelocity(SPHParticleContainer& particles, const Vec3& gravity, Real timeStep)
@@ -692,15 +717,12 @@ void VirtualParticleMotion::collectForceAndTorque(const virtualParticleContainer
     }
 }
 
-void composeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
-                     AppliedLoadContainer& appliedLoads)
+void addSPHForceAndTorque(LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads)
 {
-    const auto& owners = particles.host();
+    auto& owners = particles.host();
     const auto& hydraulic = hydraulicLoads.host();
     if (hydraulic.size() != owners.size())
         throw std::logic_error("The fluid force and torque buffer must match the LS particle count.");
-    auto& applied = appliedLoads.host();
-    applied.resize(owners.size());
 
     const int count = static_cast<int>(owners.size());
 #if defined(_OPENMP)
@@ -708,9 +730,9 @@ void composeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTo
 #endif
     for (int index = 0; index < count; ++index)
     {
-        const auto& owner = owners[index];
         const auto& load = hydraulic[index].value_;
-        applied[index] = {owner.force() + load.force_, owner.torque() + load.torque_};
+        owners[index].addForce(load.force_);
+        owners[index].addTorque(load.torque_);
     }
 }
 

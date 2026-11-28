@@ -200,20 +200,8 @@ private:
 struct ForceAndTorque {
     math::Vec3 force_{math::Vec3::zero()};
     math::Vec3 torque_{math::Vec3::zero()};
-
-    const math::Vec3& force() const noexcept { return force_; }
-    const math::Vec3& torque() const noexcept { return torque_; }
-    void addForce(const math::Vec3& force) noexcept { force_ += force; }
-    void addTorque(const math::Vec3& torque) noexcept { torque_ += torque; }
-    void setForce(const math::Vec3& force) noexcept { force_ = force; }
-    void setTorque(const math::Vec3& torque) noexcept { torque_ = torque; }
-
-    struct forceField { inline static constexpr auto member = &ForceAndTorque::force_; };
-    struct torqueField { inline static constexpr auto member = &ForceAndTorque::torque_; };
-    using DeviceLayout = deviceLayout<forceField, torqueField>;
 };
 static_assert(std::is_standard_layout_v<ForceAndTorque> && sizeof(ForceAndTorque) == 2 * sizeof(math::Vec3));
-using AppliedLoadContainer = hostAoSDeviceSoA<ForceAndTorque, ForceAndTorque::DeviceLayout>;
 
 /** Stores the fluid force and torque as one device field. */
 struct PackedForceAndTorque {
@@ -224,9 +212,8 @@ struct PackedForceAndTorque {
 static_assert(sizeof(PackedForceAndTorque) == sizeof(ForceAndTorque));
 using FluidForceAndTorqueContainer = hostAoSDeviceSoA<PackedForceAndTorque, PackedForceAndTorque::DeviceLayout>;
 
-/** Combines mechanical and hydraulic loads for the next kick. */
-void composeSPHLoads(const LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads,
-                     AppliedLoadContainer& appliedLoads);
+/** Adds the held fluid force and torque to the LS particles' mechanical loads. */
+void addSPHForceAndTorque(LSParticleContainer& particles, const FluidForceAndTorqueContainer& hydraulicLoads);
 
 /** Tracks virtual-particle motion and the ranges grouped by LS owner. */
 class VirtualParticleMotion
@@ -267,10 +254,10 @@ void initializeSPHParticles(SPHParticleContainer& particles, math::Real referenc
 void prepareSPHDensityAndFreeSurface(FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
 /** Advances density and pressure by one acoustic substep. */
 void updateSPHDensity(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters, math::Real timeStep);
-/** Evaluates viscosity, gravity-independent prior force, and wall reaction. */
-void updateSPHPriorForceAndBoundaryForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
+/** Updates the held viscous force and its wall reaction. */
+void updateSPHViscousForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
 /** Evaluates pressure force and corresponding wall reaction. */
-void updateSPHPressureForceAndBoundaryForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
+void updateSPHPressureForce(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
 
 /** Integrates fluid velocity for one acoustic substep. */
 void integrateSPHVelocity(SPHParticleContainer& particles, const math::Vec3& gravity, math::Real timeStep);
