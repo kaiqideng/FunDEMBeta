@@ -2,15 +2,13 @@
 
 #include "execution/cpu/parallelPolicy.h"
 #include "execution/sphFunctions.h"
-#include "math/Indexing.h"
+#include "execution/cpu/pointGrid.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
-#include <utility>
 
 namespace fundem::cpu
 {
@@ -20,137 +18,20 @@ namespace
 using math::Real;
 using math::Vec3;
 
-struct gridEntry {
-    int hash_{-1};
-    int particleIndex_{-1};
-};
-
-class uniformSpatialGrid
+void buildNeighborList(interactionAdjacency& neighbors, const SPHParticleContainer& particles,
+                       const pointGrid& neighborGrid, Real searchRadius, bool samePopulation)
 {
-public:
-    template <class PositionGetter>
-    uniformSpatialGrid(int particleCount, PositionGetter position, Vec3 minimumBoundary, Vec3 maximumBoundary, Real cellSize, const math::periodicDomain& periodicDomain)
-        : minimumBoundary_(minimumBoundary), periodicDomain_(periodicDomain)
-    {
-        if (!math::isFinite(cellSize) || cellSize <= 0.0)
-            throw std::invalid_argument("The CPU SPH grid needs positive finite cell spacing.");
-        inverseCellSize_ = Vec3{1.0 / cellSize};
-        for (int axis = 0; axis < 3; ++axis)
-            if (periodicDomain_.periodicAxes_[axis])
-            {
-                minimumBoundary_[axis] = periodicDomain_.minimum_[axis];
-                maximumBoundary[axis] = periodicDomain_.minimum_[axis] + periodicDomain_.length_[axis];
-            }
-        const Vec3 extent = math::hadamardProduct(maximumBoundary - minimumBoundary_, inverseCellSize_);
-        constexpr int maxIndex = std::numeric_limits<int>::max();
-        if (!math::isFinite(extent) || extent.x < 0.0 || extent.y < 0.0 || extent.z < 0.0 || extent.x > maxIndex || extent.y > maxIndex || extent.z > maxIndex)
-            throw std::length_error("The CPU SPH grid dimensions are out of range.");
-        size_ = make_int3(std::max(1, static_cast<int>(std::ceil(extent.x))), std::max(1, static_cast<int>(std::ceil(extent.y))), std::max(1, static_cast<int>(std::ceil(extent.z))));
-        if (size_.x > maxIndex / size_.y || size_.x * size_.y > maxIndex / size_.z)
-            throw std::length_error("The CPU SPH grid has too many cells to index.");
-        for (int axis = 0; axis < 3; ++axis)
-            if (periodicDomain_.periodicAxes_[axis])
-                inverseCellSize_[axis] = (axis == 0 ? size_.x : axis == 1 ? size_.y : size_.z) / periodicDomain_.length_[axis];
-
-        std::vector<gridEntry> entries(static_cast<std::size_t>(particleCount));
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
-#endif
-        for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
-        {
-            entries[particleIndex] = {hash(position(particleIndex)), particleIndex};
-        }
-        std::sort(entries.begin(),
-                  entries.end(),
-                  [](const gridEntry& first, const gridEntry& second) { return first.hash_ < second.hash_ || (first.hash_ == second.hash_ && first.particleIndex_ < second.particleIndex_); });
-        if (!entries.empty() && entries.front().hash_ < 0)
-            throw std::runtime_error("Non-finite SPH position while building the CPU neighborhood.");
-
-        particleIndices_.resize(entries.size());
-        for (int sortedIndex = 0; sortedIndex < particleCount; ++sortedIndex)
-        {
-            const gridEntry& entry = entries[sortedIndex];
-            particleIndices_[sortedIndex] = entry.particleIndex_;
-            if (sortedIndex == 0 || entry.hash_ != entries[sortedIndex - 1].hash_)
-            {
-                cellHashes_.push_back(entry.hash_);
-                cellOffsets_.push_back(sortedIndex);
-            }
-        }
-        cellOffsets_.push_back(particleCount);
-    }
-
-    template <class Function> void forEachCandidate(const Vec3& position, Real searchRadius, Function function) const
-    {
-        const Vec3 local = math::hadamardProduct(periodicDomain_.wrapPosition(position) - minimumBoundary_, inverseCellSize_);
-        const Vec3 searchExtent = searchRadius * inverseCellSize_;
-        int3 begin, end;
-        execution::SPHGridAxisRange(begin.x, end.x, local.x, searchExtent.x, size_.x, periodicDomain_.periodicAxes_[0]);
-        execution::SPHGridAxisRange(begin.y, end.y, local.y, searchExtent.y, size_.y, periodicDomain_.periodicAxes_[1]);
-        execution::SPHGridAxisRange(begin.z, end.z, local.z, searchExtent.z, size_.z, periodicDomain_.periodicAxes_[2]);
-        for (int z = begin.z; z <= end.z; ++z)
-        {
-            for (int y = begin.y; y <= end.y; ++y)
-            {
-                for (int x = begin.x; x <= end.x; ++x)
-                {
-                    const int cellHash = math::linearIndex(execution::SPHGridCell(x, size_.x, periodicDomain_.periodicAxes_[0]),
-                                                           execution::SPHGridCell(y, size_.y, periodicDomain_.periodicAxes_[1]),
-                                                           execution::SPHGridCell(z, size_.z, periodicDomain_.periodicAxes_[2]),
-                                                           size_.x,
-                                                           size_.y);
-                    const auto location = std::lower_bound(cellHashes_.begin(), cellHashes_.end(), cellHash);
-                    if (location == cellHashes_.end() || *location != cellHash)
-                    {
-                        continue;
-                    }
-                    const int cellIndex = static_cast<int>(location - cellHashes_.begin());
-                    for (int sortedIndex = cellOffsets_[cellIndex]; sortedIndex < cellOffsets_[cellIndex + 1]; ++sortedIndex)
-                    {
-                        function(particleIndices_[sortedIndex]);
-                    }
-                }
-            }
-        }
-    }
-
-private:
-    static int clampCoordinate(Real coordinate, int size) noexcept
-    {
-        return coordinate >= size ? size - 1 : (coordinate > 0.0 ? static_cast<int>(std::floor(coordinate)) : 0);
-    }
-
-    int hash(const Vec3& position) const noexcept
-    {
-        if (!math::isFinite(position))
-            return -1;
-        const Vec3 local = math::hadamardProduct(periodicDomain_.wrapPosition(position) - minimumBoundary_, inverseCellSize_);
-        const int x = clampCoordinate(local.x, size_.x);
-        const int y = clampCoordinate(local.y, size_.y);
-        const int z = clampCoordinate(local.z, size_.z);
-        return math::linearIndex(x, y, z, size_.x, size_.y);
-    }
-
-    Vec3 minimumBoundary_{Vec3::zero()};
-    Vec3 inverseCellSize_{Vec3::zero()};
-    math::periodicDomain periodicDomain_{};
-    int3 size_{1, 1, 1};
-    std::vector<int> cellHashes_;
-    std::vector<int> cellOffsets_;
-    std::vector<int> particleIndices_;
-};
-
-template <class PositionGetter>
-void buildNeighborList(std::vector<int>& offsets, std::vector<int>& indices, int particleCount, PositionGetter position,
-                       const uniformSpatialGrid& neighborGrid, Real searchRadius, bool samePopulation)
-{
+    const auto& fluid = particles.host();
+    const int particleCount = static_cast<int>(fluid.size());
+    auto& offsets = neighbors.offsets_;
+    auto& indices = neighbors.interactionIndices_;
     offsets.assign(static_cast<std::size_t>(particleCount) + 1, 0);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
 #endif
     for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
     {
-        neighborGrid.forEachCandidate(position(particleIndex), searchRadius, [&](int neighborIndex)
+        neighborGrid.forEachCandidate(fluid[particleIndex].position(), searchRadius, [&](int neighborIndex)
         {
             if (!samePopulation || neighborIndex != particleIndex)
                 ++offsets[particleIndex + 1];
@@ -170,7 +51,7 @@ void buildNeighborList(std::vector<int>& offsets, std::vector<int>& indices, int
     for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
     {
         int writeIndex = offsets[particleIndex];
-        neighborGrid.forEachCandidate(position(particleIndex), searchRadius, [&](int neighborIndex)
+        neighborGrid.forEachCandidate(fluid[particleIndex].position(), searchRadius, [&](int neighborIndex)
         {
             if (!samePopulation || neighborIndex != particleIndex)
                 indices[writeIndex++] = neighborIndex;
@@ -213,14 +94,39 @@ void initializeSPHParticles(SPHParticleContainer& particles, Real referenceDensi
     }
 }
 
-void prepareSPHDensityAndFreeSurface(FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
+void prepareSPHDensityAndFreeSurface(const FluidNeighborhood& neighbors, SPHParticleContainer& particles,
+                                     const virtualParticleContainer& virtualParticles, const FluidInteractionParameters& parameters)
 {
     auto& particleHost = particles.host();
-    const auto& virtualParticleHost = virtualParticles.host();
+    const auto& wallParticles = virtualParticles.host();
     const int particleCount = static_cast<int>(particleHost.size());
-    Real* const newDensities = neighbors.hostAdvectionDensities(particleHost.size());
     const auto& periodicDomain = parameters.periodicDomain_;
     const Real smoothingLength = parameters.smoothingLength_;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
+#endif
+    for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
+    {
+        auto& particle = particleHost[particleIndex];
+        Real positionDivergence = 0.0;
+        for (const int neighbor : neighbors.fluidNeighbors(particleIndex))
+        {
+            const auto& other = particleHost[neighbor];
+            const Vec3 separation = periodicDomain.minimumImage(particle.position() - other.position());
+            const Real volume = parameters.particleMass_ / execution::nonZeroDensity(other.density());
+            positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, volume, smoothingLength);
+        }
+        for (const int neighbor : neighbors.wallNeighbors(particleIndex))
+        {
+            const auto& wall = wallParticles[neighbor];
+            const Vec3 separation = periodicDomain.minimumImage(particle.position() - wall.position());
+            positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, wall.volume(), smoothingLength);
+        }
+        particle.setFreeSurface(execution::isFreeSurface(positionDivergence));
+    }
+
+    // The complete surface pass reads the old densities before any particle writes its new density.
     const Real supportRadius = 2.0 * smoothingLength;
     const Real referenceVolume = parameters.particleMass_ / parameters.referenceDensity_;
     const Real selfKernel = execution::wendlandKernel3D(0.0, smoothingLength);
@@ -229,46 +135,25 @@ void prepareSPHDensityAndFreeSurface(FluidNeighborhood& neighbors, SPHParticleCo
 #endif
     for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
     {
-        SPHParticle& particle = particleHost[particleIndex];
-        const bool reinitializeDensity = !particle.isConstrained();
-        Real positionDivergence = 0.0;
+        auto& particle = particleHost[particleIndex];
+        if (particle.isConstrained())
+            continue;
+
         Real kernelSum = selfKernel;
         for (const int neighbor : neighbors.fluidNeighbors(particleIndex))
         {
-            const SPHParticle& neighborParticle = particleHost[neighbor];
-            const Vec3 separation = periodicDomain.minimumImage(particle.position() - neighborParticle.position());
-            const Real neighborVolume = parameters.particleMass_ / execution::nonZeroDensity(neighborParticle.density());
-            positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, neighborVolume, smoothingLength);
-            if (reinitializeDensity)
-            {
-                const Real distance = math::norm(separation);
-                if (distance < supportRadius)
-                    kernelSum += execution::wendlandKernel3D(distance, smoothingLength);
-            }
+            const Vec3 separation = periodicDomain.minimumImage(particle.position() - particleHost[neighbor].position());
+            const Real distance = math::norm(separation);
+            if (distance < supportRadius)
+                kernelSum += execution::wendlandKernel3D(distance, smoothingLength);
         }
         for (const int neighbor : neighbors.wallNeighbors(particleIndex))
         {
-            const virtualParticle& wall = virtualParticleHost[neighbor];
+            const auto& wall = wallParticles[neighbor];
             const Vec3 separation = periodicDomain.minimumImage(particle.position() - wall.position());
-            positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, wall.volume(), smoothingLength);
-            if (reinitializeDensity)
-                kernelSum += wall.volume() / referenceVolume * execution::wendlandKernel3D(math::norm(separation), smoothingLength);
+            kernelSum += wall.volume() / referenceVolume * execution::wendlandKernel3D(math::norm(separation), smoothingLength);
         }
-        particle.setFreeSurface(execution::isFreeSurface(positionDivergence));
-        if (reinitializeDensity)
-            newDensities[particleIndex] = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
-    }
-
-    // Surface classification must see the old neighbor densities throughout its pass.
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold)
-#endif
-    for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
-    {
-        SPHParticle& particle = particleHost[particleIndex];
-        if (particle.isConstrained())
-            continue;
-        const Real density = newDensities[particleIndex];
+        const Real density = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
         particle.setDensity(density);
         particle.setPressure(execution::computePressureFromDensity(density, parameters.referenceDensity_, parameters.soundSpeed_));
     }
@@ -511,25 +396,22 @@ FluidStateStatistics calculateFluidStateStatistics(const SPHParticleContainer& p
     return {maximumVelocity, maximumAcceleration, minimumDensity, maximumDensity, invalidValueCount};
 }
 
-BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticleContainer& particles)
+Real maximumBoundaryTravel(const virtualParticleContainer& walls, Real duration)
 {
-    const auto& particleHost = particles.host();
-    const int particleCount = static_cast<int>(particleHost.size());
-    Real maximumVelocity = 0.0;
-    Real maximumAcceleration = 0.0;
-    int invalidValueCount = 0;
+    const auto& particles = walls.host();
+    const int particleCount = static_cast<int>(particles.size());
+    Real maximumTravel = 0.0;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold) reduction(max : maximumVelocity, maximumAcceleration) reduction(+ : invalidValueCount)
+#pragma omp parallel for schedule(static) if (particleCount >= parallelParticleThreshold) reduction(max : maximumTravel)
 #endif
-    for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
+    for (int index = 0; index < particleCount; ++index)
     {
-        const virtualParticle& particle = particleHost[particleIndex];
-        const auto statistics = evaluateMotionStatistics(particle.velocity(), particle.acceleration());
-        maximumVelocity = std::max(maximumVelocity, statistics.maximumVelocity_);
-        maximumAcceleration = std::max(maximumAcceleration, statistics.maximumAcceleration_);
-        invalidValueCount += statistics.invalidValueCount_;
+        const auto& velocity = particles[index].velocity();
+        const auto& acceleration = particles[index].acceleration();
+        const Real travel = math::norm(velocity) * duration + 0.5 * math::norm(acceleration) * duration * duration;
+        maximumTravel = std::max(maximumTravel, math::isFinite(travel) ? travel : std::numeric_limits<Real>::infinity());
     }
-    return {maximumVelocity, maximumAcceleration, invalidValueCount};
+    return maximumTravel;
 }
 
 } // namespace fundem::cpu
@@ -537,86 +419,33 @@ BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticle
 namespace fundem
 {
 
-void FluidNeighborhood::buildHost(const SPHParticleContainer& particles,
-                                const virtualParticleContainer& walls,
-                                const math::Vec3& minimumBoundary,
-                                const math::Vec3& maximumBoundary,
-                                math::Real cellSize,
-                                math::Real searchRadius,
-                                const math::periodicDomain& periodicDomain)
+void FluidNeighborhood::buildCandidateLists(const SPHParticleContainer& particles,
+                                            const virtualParticleContainer& walls,
+                                            const math::Vec3& minimumBoundary,
+                                            const math::Vec3& maximumBoundary,
+                                            math::Real cellSize,
+                                            math::Real searchRadius,
+                                            const math::periodicDomain& periodicDomain)
 {
-    invalidate();
+    if (!math::isFinite(searchRadius) || searchRadius < 0.0)
+        throw std::invalid_argument("The CPU SPH search radius must be finite and nonnegative.");
     const auto& fluid = particles.host();
     const auto& boundary = walls.host();
-    constexpr auto maximumPopulation = static_cast<std::size_t>(std::numeric_limits<int>::max());
-    if (fluid.size() > maximumPopulation || boundary.size() > maximumPopulation)
-        throw std::length_error("The CPU SPH neighborhood has too many particles to index.");
-    const int fluidCount = static_cast<int>(fluid.size());
-    const int wallCount = static_cast<int>(boundary.size());
-    const auto fluidPosition = [&](int index) -> const math::Vec3& { return fluid[index].position(); };
-    const auto wallPosition = [&](int index) -> const math::Vec3& { return boundary[index].position(); };
-    const cpu::uniformSpatialGrid fluidGrid(fluidCount, fluidPosition, minimumBoundary, maximumBoundary, cellSize, periodicDomain);
-    cpu::buildNeighborList(fluidNeighbors_.offsets_, fluidNeighbors_.indices_, fluidCount, fluidPosition, fluidGrid, searchRadius, true);
-    if (wallCount > 0)
+    cpu::pointGrid grid;
+    grid.build(fluid.size(), [&](int index) -> const math::Vec3& { return fluid[index].position(); },
+               cellSize, minimumBoundary, maximumBoundary, periodicDomain);
+    cpu::buildNeighborList(fluidNeighbors_, particles, grid, searchRadius, true);
+    if (!boundary.empty())
     {
-        const cpu::uniformSpatialGrid wallGrid(wallCount, wallPosition, minimumBoundary, maximumBoundary, cellSize, periodicDomain);
-        cpu::buildNeighborList(wallNeighbors_.offsets_, wallNeighbors_.indices_, fluidCount, fluidPosition, wallGrid, searchRadius, false);
+        grid.build(boundary.size(), [&](int index) -> const math::Vec3& { return boundary[index].position(); },
+                   cellSize, minimumBoundary, maximumBoundary, periodicDomain);
+        cpu::buildNeighborList(wallNeighbors_, particles, grid, searchRadius, false);
     }
     else
     {
         wallNeighbors_.offsets_.clear();
-        wallNeighbors_.indices_.clear();
+        wallNeighbors_.interactionIndices_.clear();
     }
-
-    auto& reference = positions_.host();
-    const std::size_t count = fluid.size() + boundary.size();
-    reference.resize(count);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (count >= cpu::parallelParticleThreshold)
-#endif
-    for (std::ptrdiff_t index = 0; index < static_cast<std::ptrdiff_t>(count); ++index)
-        reference[index].position_ = index < fluidCount ? fluidPosition(static_cast<int>(index)) : wallPosition(static_cast<int>(index - fluidCount));
-    valid_ = true;
-}
-
-#if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
-void FluidNeighborhood::captureDevice(const SPHParticleContainer& particles, const virtualParticleContainer& boundaries, cudaStream_t stream)
-{
-    const auto fluidCount = particles.deviceSize();
-    const auto boundaryCount = boundaries.deviceSize();
-    positions_.resizeDevice(fluidCount + boundaryCount);
-    auto* reference = positions_.device<NeighborReferencePosition::positionField>();
-    if (fluidCount > 0)
-        host_device_detail::checkCuda(cudaMemcpyAsync(reference, particles.device<pointMass::positionField>(), fluidCount * sizeof(math::Vec3), cudaMemcpyDeviceToDevice, stream), "SPH neighbor reference copy");
-    if (boundaryCount > 0)
-        host_device_detail::checkCuda(cudaMemcpyAsync(reference + fluidCount, boundaries.device<pointMass::positionField>(), boundaryCount * sizeof(math::Vec3), cudaMemcpyDeviceToDevice, stream), "SPH boundary reference copy");
-    valid_ = true;
-}
-#endif
-
-bool FluidNeighborhood::needsRebuild(const SPHParticleContainer& particles, const virtualParticleContainer& boundaries, math::Real skin, bool checkBoundary) const
-{
-    const auto& fluid = particles.host();
-    const auto& wall = boundaries.host();
-    const auto& reference = positions_.host();
-    const std::size_t count = fluid.size() + wall.size();
-    if (!valid_ || reference.size() != count || fluidNeighbors_.offsets_.size() != fluid.size() + 1)
-        return true;
-    const auto fluidCount = static_cast<std::ptrdiff_t>(fluid.size());
-    const auto scanCount = static_cast<std::ptrdiff_t>(checkBoundary ? count : fluid.size());
-    math::Real maximumSquaredDisplacement = 0.0;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if (scanCount >= cpu::parallelParticleThreshold) reduction(max : maximumSquaredDisplacement)
-#endif
-    for (std::ptrdiff_t index = 0; index < scanCount; ++index)
-    {
-        const math::Vec3& position = index < fluidCount ? fluid[index].position() : wall[index - fluidCount].position();
-        const math::Real squared = finiteSPHSquaredDisplacement(position, reference[index].position_);
-        maximumSquaredDisplacement = std::max(maximumSquaredDisplacement, squared);
-    }
-    if (!math::isFinite(maximumSquaredDisplacement))
-        throw std::runtime_error("Non-finite SPH position while checking the neighborhood displacement.");
-    return exceedsSkin(maximumSquaredDisplacement, skin);
 }
 
 void VirtualParticleMotion::reset() noexcept { ownerOffsets_.clear(); }

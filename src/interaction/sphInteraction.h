@@ -1,10 +1,11 @@
 /**
  * @file sphInteraction.h
- * @brief Shared SPH stage parameters, search references and boundary loads.
+ * @brief Shared SPH stage parameters, neighbor data and boundary loads.
  */
 #pragma once
 
 #include "data/HostAoSDeviceSoA.h"
+#include "interaction/neighborRange.h"
 #include "math/PeriodicDomain.h"
 #include "particle/LSParticle.h"
 #include "particle/SPHParticle.h"
@@ -15,7 +16,6 @@
 #endif
 
 #include <cstddef>
-#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -31,24 +31,6 @@ struct FluidStateStatistics {
     int invalidValueCount_{0};            ///< Number of particles containing invalid state.
 };
 
-/** Virtual-boundary kinematic extrema and validity counters. */
-struct BoundaryMotionStatistics {
-    math::Real maximumVelocity_{0.0};     ///< Largest finite boundary speed.
-    math::Real maximumAcceleration_{0.0}; ///< Largest finite boundary acceleration.
-    int invalidValueCount_{0};            ///< Number of invalid virtual particles.
-};
-
-FUNDEM_MATH_HD inline BoundaryMotionStatistics evaluateMotionStatistics(
-    const math::Vec3& velocity,
-    const math::Vec3& acceleration) noexcept
-{
-    const bool validVelocity = math::isFinite(velocity);
-    const bool validAcceleration = math::isFinite(acceleration);
-    return {validVelocity ? math::norm(velocity) : 0.0,
-            validAcceleration ? math::norm(acceleration) : 0.0,
-            validVelocity && validAcceleration ? 0 : 1};
-}
-
 FUNDEM_MATH_HD inline FluidStateStatistics evaluateFluidStateStatistics(
     const math::Vec3& velocity,
     const math::Vec3& acceleration,
@@ -57,25 +39,15 @@ FUNDEM_MATH_HD inline FluidStateStatistics evaluateFluidStateStatistics(
     math::Real densityRate,
     const math::Vec3& position) noexcept
 {
-    const auto kinematics = evaluateMotionStatistics(velocity, acceleration);
+    const bool validVelocity = math::isFinite(velocity);
+    const bool validAcceleration = math::isFinite(acceleration);
     const bool validDensity = math::isFinite(density);
     const math::Real finiteDensity = validDensity ? density : 0.0;
-    const bool validState = kinematics.invalidValueCount_ == 0 && validDensity &&
+    const bool validState = validVelocity && validAcceleration && validDensity &&
                            math::isFinite(pressure) && math::isFinite(densityRate) && math::isFinite(position);
-    return {kinematics.maximumVelocity_, kinematics.maximumAcceleration_,
+    return {validVelocity ? math::norm(velocity) : 0.0,
+            validAcceleration ? math::norm(acceleration) : 0.0,
             finiteDensity, finiteDensity, validState ? 0 : 1};
-}
-
-inline constexpr math::Real invalidSPHSquaredDisplacement = std::numeric_limits<math::Real>::infinity();
-
-/** An invalid position invalidates the cached neighborhood. */
-FUNDEM_MATH_HD inline math::Real finiteSPHSquaredDisplacement(
-    const math::Vec3& position,
-    const math::Vec3& reference) noexcept
-{
-    const auto displacement = position - reference;
-    const math::Real squared = math::dot(displacement, displacement);
-    return math::isFinite(squared) ? squared : invalidSPHSquaredDisplacement;
 }
 
 /** Immutable physical values shared by interaction stages. */
@@ -90,110 +62,44 @@ struct FluidInteractionParameters {
     math::periodicDomain periodicDomain_{};  ///< Translational images; physical particles are never duplicated.
 };
 
-/** Position at the most recent neighborhood build, independent of physical particle state. */
-struct NeighborReferencePosition {
-    math::Vec3 position_{math::Vec3::zero()}; ///< World position at the last search build.
-    struct positionField { inline static constexpr auto member = &NeighborReferencePosition::position_; };
-    using DeviceLayout = deviceLayout<positionField>;
-};
-using NeighborReferencePositionContainer = hostAoSDeviceSoA<NeighborReferencePosition, NeighborReferencePosition::DeviceLayout>;
-
-/** Owns search data and reference positions for the active SPH backend. */
+/** Owns the host candidate lists and device search grids. */
 class FluidNeighborhood
 {
 public:
-    struct NeighborRange
-    {
-        const int* first_{nullptr};
-        const int* last_{nullptr};
-
-        const int* begin() const noexcept { return first_; }
-        const int* end() const noexcept { return last_; }
-    };
-
-    /** Forgets search validity while retaining allocated storage. */
-    void invalidate() noexcept { valid_ = false; }
-    bool valid() const noexcept { return valid_; }
-    const NeighborReferencePositionContainer& positions() const noexcept { return positions_; }
     double deviceMemoryGB() const noexcept
     {
-        double memory = positions_.deviceMemoryGB();
 #if FUNDEM_HAS_CUDA
-        memory += fluidGrid_.deviceMemoryGB() + wallGrid_.deviceMemoryGB();
-        memory += static_cast<double>(deviceAdvectionDensityCapacity_) * sizeof(math::Real) / (1024.0 * 1024.0 * 1024.0);
+        return fluidGrid_.deviceMemoryGB() + wallGrid_.deviceMemoryGB();
+#else
+        return 0.0;
 #endif
-        return memory;
     }
 
-    /** Builds the host candidate lists and records the reference positions. */
-    void buildHost(const SPHParticleContainer& particles,
-                   const virtualParticleContainer& walls,
-                   const math::Vec3& minimumBoundary,
-                   const math::Vec3& maximumBoundary,
-                   math::Real cellSize,
-                   math::Real searchRadius,
-                   const math::periodicDomain& periodicDomain = {});
-    NeighborRange fluidNeighbors(int particleIndex) const noexcept { return fluidNeighbors_.range(particleIndex); }
-    NeighborRange wallNeighbors(int particleIndex) const noexcept { return wallNeighbors_.range(particleIndex); }
-    /** Reserves staged densities until the complete surface pass has read the old values. */
-    math::Real* hostAdvectionDensities(std::size_t count)
-    {
-        advectionDensities_.resize(count);
-        return advectionDensities_.data();
-    }
+    /** Builds the host candidate lists for an advection interval. */
+    void buildCandidateLists(const SPHParticleContainer& particles,
+                             const virtualParticleContainer& walls,
+                             const math::Vec3& minimumBoundary,
+                             const math::Vec3& maximumBoundary,
+                             math::Real cellSize,
+                             math::Real searchRadius,
+                             const math::periodicDomain& periodicDomain = {});
+    cpu::interactionAdjacency::Range fluidNeighbors(int particleIndex) const noexcept { return fluidNeighbors_.range(particleIndex); }
+    cpu::interactionAdjacency::Range wallNeighbors(int particleIndex) const noexcept { return wallNeighbors_.range(particleIndex); }
 
 #if FUNDEM_HAS_CUDA
     spatialGridContainer& fluidGrid() noexcept { return fluidGrid_; }
     const spatialGridContainer& fluidGrid() const noexcept { return fluidGrid_; }
     spatialGridContainer& wallGrid() noexcept { return wallGrid_; }
     const spatialGridContainer& wallGrid() const noexcept { return wallGrid_; }
-    math::Real* deviceAdvectionDensities(std::size_t capacity)
-    {
-        if (capacity > deviceAdvectionDensityCapacity_)
-        {
-            deviceAdvectionDensities_.allocate(capacity);
-            deviceAdvectionDensityCapacity_ = capacity;
-        }
-        return deviceAdvectionDensities_.data();
-    }
-    /** Captures device positions on the same stream as the grid build. */
-    void captureDevice(const SPHParticleContainer& particles, const virtualParticleContainer& walls, cudaStream_t stream);
 #endif
 
-    /** Checks cached host neighbors. With @p checkBoundary false, wall positions must remain fixed. */
-    bool needsRebuild(const SPHParticleContainer& particles, const virtualParticleContainer& walls, math::Real skin, bool checkBoundary = true) const;
-    /** Tests a reduced displacement against the relative-motion allowance. */
-    bool exceedsSkin(math::Real maximumSquaredDisplacement, math::Real skin) const noexcept
-    {
-        return !valid_ || !math::isFinite(maximumSquaredDisplacement) || skin < 0.0 || 4.0 * maximumSquaredDisplacement > skin * skin;
-    }
-
 private:
-    struct NeighborList
-    {
-        NeighborRange range(int particleIndex) const noexcept
-        {
-            if (indices_.empty())
-                return {};
-            const auto* first = indices_.data();
-            return {first + offsets_[particleIndex], first + offsets_[particleIndex + 1]};
-        }
-
-        std::vector<int> offsets_; ///< Owner-to-neighbor range offsets with one sentinel.
-        std::vector<int> indices_; ///< Flattened neighbor indices.
-    };
-
-    NeighborList fluidNeighbors_;
-    NeighborList wallNeighbors_;
-    std::vector<math::Real> advectionDensities_;
+    cpu::interactionAdjacency fluidNeighbors_;
+    cpu::interactionAdjacency wallNeighbors_;
 #if FUNDEM_HAS_CUDA
     spatialGridContainer fluidGrid_;
     spatialGridContainer wallGrid_;
-    host_device_detail::deviceArray<math::Real> deviceAdvectionDensities_;
-    std::size_t deviceAdvectionDensityCapacity_{0};
 #endif
-    NeighborReferencePositionContainer positions_; ///< Fluid positions followed by wall positions.
-    bool valid_{false};                     ///< Whether reference positions match the cached search.
 };
 
 /** Paired world force and torque. */
@@ -251,7 +157,7 @@ namespace fundem::cpu
 void initializeSPHParticles(SPHParticleContainer& particles, math::Real referenceDensity, math::Real soundSpeed);
 
 /** Classifies the free surface using old densities and reinitializes unconstrained densities. */
-void prepareSPHDensityAndFreeSurface(FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
+void prepareSPHDensityAndFreeSurface(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters);
 /** Advances density and pressure by one acoustic substep. */
 void updateSPHDensity(const FluidNeighborhood& neighbors, SPHParticleContainer& particles, const virtualParticleContainer& walls, const FluidInteractionParameters& parameters, math::Real timeStep);
 /** Updates the held viscous force and its wall reaction. */
@@ -265,7 +171,7 @@ void integrateSPHVelocity(SPHParticleContainer& particles, const math::Vec3& gra
 void integrateSPHPosition(SPHParticleContainer& particles, math::Real timeStep);
 /** Reduces fluid extrema and invalid-state counts. */
 FluidStateStatistics calculateFluidStateStatistics(const SPHParticleContainer& particles, const math::Vec3& gravity);
-/** Reduces boundary kinematic extrema and invalid-state counts. */
-BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticleContainer& walls);
+/** Returns the maximum predicted wall-point travel, or infinity for invalid motion. */
+math::Real maximumBoundaryTravel(const virtualParticleContainer& walls, math::Real duration);
 
 } // namespace fundem::cpu

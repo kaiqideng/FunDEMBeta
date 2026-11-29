@@ -148,34 +148,42 @@ The public particle setter continues to reject invalid user input. Internal comp
 
 The existing end-of-acoustic-step statistics also inspect density rate, pressure, and position. No full `isValid()` pass was added inside neighbor interactions. Emergency density limits remain a last-resort numerical bound, not a substitute for reporting invalid calculations.
 
-## 6. Reuse neighbors only while their displacement allowance is valid
+## 6. Build one neighborhood per advection interval
 
-Affected code: `src/interaction/sphInteraction.h`, `src/interaction/sphInteraction.cpp`,
-the CUDA displacement reduction, and the SPH advection and acoustic stages.
+`FluidNeighborhood` owns the CPU fluid and wall candidate lists and the
+CUDA fluid and wall grids. The CPU builds both lists with the shared
+`pointGrid`, using the bounded grid and periodic settings of the SPH domain.
+Initialization builds one search to assemble the
+initial fluid force. At each advection start, the solver updates the wall
+pose, applies source constraints and builds the active search. The first
+neighbor traversal classifies the free surface using the old densities.
+A second traversal recomputes density from the kernel sum and writes density
+and pressure directly to unconstrained particles. It uses positions and
+wall volumes, so all threads can write their own particle's state. The CPU
+loops finish in order, and CUDA orders the kernels on the solver stream.
+The extra neighbor traversal saves the per-particle density buffer.
 
-`FluidNeighborhood` owns the CPU neighbor rows, the CUDA fluid and wall
-grids, their build reference positions, and the reusable density work buffer.
-Each advection interval builds the search after updating the boundary pose and
-applying source constraints. A single neighbor traversal classifies the free
-surface from the old densities and stages new unconstrained densities.
-A separate pass commits the new densities and pressures. The first density
-half-step uses the fresh search directly. Other acoustic starts
-check fluid positions and include the wall positions when the boundary can
-move. After each DKD half drift, only fluid positions need a displacement
-check. Wall positions stay fixed through both half drifts and have already
-met the bound when the acoustic step began.
+CPU reuses those candidate lists and CUDA reuses those grids across the
+interval. Both evaluate interactions with current separations and physical
+support `2h`. For prediction horizon `T`, the solver estimates each virtual
+wall point's travel as `norm(v) * T + 0.5 * norm(a) * T^2`. CPU and CUDA
+take the maximum of those per-point estimates to obtain the wall allowance.
+Stationary or absent walls contribute zero. Nonfinite wall motion fails
+advection preparation.
 
-The search skin uses zero motion bounds for stationary walls. At an advection
-start, moving walls use the measured maximum speed and acceleration. The
-solver compares actual displacement to half the search skin. Keeping each
-member of a pair within half the skin bounds their relative displacement by
-the full skin. Invalid references, population changes, or an exhausted skin
-trigger a rebuild. Displacement checks still reject nonfinite coordinates.
-A search-only rebuild preserves density,
-viscous prior force and the advection phase. Physical kernel support remains
-`2h`. CPU uses a parallel reduction and CUDA reduces on the supplied stream.
-Reported device memory includes both grids, their saved reference positions,
-and the staged-density buffer.
+The fluid allowance uses the larger of the design and measured fluid
+speeds together with the measured maximum fluid acceleration. The search
+radius adds the greater of twice that fluid allowance and the sum of the
+fluid and wall allowances to `2h`. Fluid state validity checks run at the
+acoustic endpoint.
+
+Jet emission and changes in the effective wall volume, such as those at a
+Jet opening, restart advection before the new search is built. Ordinary
+particle motion reuses the current search until the next advection start.
+If actual relative motion exceeds the predicted allowance, interactions can
+miss eligible neighbors until the next build. Finite endpoint statistics
+alone cannot detect those omissions. Device memory reporting includes the
+two active grids.
 
 ## 7. Safe intervals and application-defined SPH sources
 
@@ -235,7 +243,7 @@ workbench can build its own frame archive, playback cache, or export format on
 top of that observation interface. The application owns its formats and UI
 settings. A synchronized particle frame exports physical state for use in a
 fresh solver. In-process continuation also retains the current advection
-phase, search references and coupling loads, and may retain application source
+phase, the built neighborhood and coupling loads, and may retain application source
 state.
 
 Refer to the application's current user documentation for its storage limits,
@@ -299,7 +307,7 @@ The regression suites cover:
 
 - `SPHCPUStateTest` / `SPHStateTest`: synchronized output, nested and throwing observers, and continuation under a fixed synchronization schedule;
 - `SPHCouplingTest`: held torque under rotation, reaction impulse with a known external-force budget, reuse of the assembled load at the first half kick, complete wall kinematics, and non-mutating observations;
-- `SPHRobustnessTest`: invalid-rate latching, approaching particles crossing cells, boundary displacement, and extreme interval conversion.
+- `SPHRobustnessTest`: invalid-rate latching, fresh-grid coordinate guards, buffered pairs entering physical support, and extreme interval conversion.
 
 The CTest targets include `FunDEM.SPHState.CPU`, `FunDEM.SPHCoupling` and
 `FunDEM.SPHRobustness`. CUDA-enabled builds also register `FunDEM.SPHState` and

@@ -4,10 +4,14 @@
  */
 #pragma once
 
-#include "math/Vector3.h"
+#include "math/Indexing.h"
+#include "math/PeriodicDomain.h"
+#include "parallelPolicy.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace fundem::cpu
@@ -41,6 +45,34 @@ public:
      */
     void build(const std::vector<Vec3>& positions, Real cellSize);
 
+    /** Rebuilds from indexed world positions in a bounded, optionally periodic domain.
+     * Nonperiodic axes clamp outlying positions to the end cells. Periodic axes
+     * wrap positions and visit each covered cell once in query order. Invalid
+     * cell size or enabled periodic-axis geometry throws std::invalid_argument.
+     */
+    template <class PositionGetter>
+    void build(std::size_t count, PositionGetter position, Real cellSize, const Vec3& minimumBoundary,
+               Vec3 maximumBoundary, const math::periodicDomain& periodicDomain)
+    {
+        configureBounded(count, cellSize, minimumBoundary, maximumBoundary, periodicDomain);
+        const int pointCount = static_cast<int>(count);
+        int invalid = 0;
+#if defined(_OPENMP)
+#pragma omp parallel for reduction(| : invalid) schedule(static) if (pointCount >= parallelParticleThreshold)
+#endif
+        for (int index = 0; index < pointCount; ++index)
+        {
+            const auto& center = position(index);
+            if (math::isFinite(center))
+                entries_[index] = {boundedCell(center), index};
+            else
+                invalid = 1;
+        }
+        if (invalid)
+            throw std::runtime_error("Non-finite point position while building a bounded grid.");
+        finishBuild(pointCount);
+    }
+
     /** Clears indexed entries while retaining allocated capacity. */
     void clear() noexcept;
 
@@ -71,14 +103,19 @@ public:
                     visitCell(cell);
             return;
         }
+        const auto wrap = [](std::int64_t coordinate, std::int64_t size) {
+            return size == 0 ? coordinate : math::gridCell(static_cast<int>(coordinate), static_cast<int>(size), true);
+        };
         // Explicit end checks avoid incrementing an integer already at its limit.
         for (auto z = range.lower_.z_;; ++z)
         {
+            const auto cellZ = wrap(z, range.wrapSize_.z_);
             for (auto y = range.lower_.y_;; ++y)
             {
+                const auto cellY = wrap(y, range.wrapSize_.y_);
                 for (auto x = range.lower_.x_;; ++x)
                 {
-                    if (const auto* cell = findCell({x, y, z}))
+                    if (const auto* cell = findCell({wrap(x, range.wrapSize_.x_), cellY, cellZ}))
                         visitCell(*cell);
                     if (x == range.upper_.x_)
                         break;
@@ -110,20 +147,27 @@ private:
         int end_;       ///< Exclusive sorted-entry index.
     };
     struct queryRange {
-        gridCell lower_, upper_; ///< Inclusive occupied-coordinate bounds.
+        gridCell lower_, upper_; ///< Inclusive bounds in traversal order.
+        gridCell wrapSize_;      ///< Periodic axis cell counts where the traversal crosses a seam.
         bool empty_{true};       ///< No occupied cells intersect this query.
         bool scanOccupied_{false}; ///< Scan occupied rather than empty cells.
         bool all_{false};        ///< Coordinate limits require conservative fallback.
     };
 
+    void configureBounded(std::size_t count, Real cellSize, const Vec3& minimumBoundary,
+                          Vec3 maximumBoundary, const math::periodicDomain& periodicDomain);
+    void finishBuild(int count);
+    gridCell boundedCell(const Vec3& position) const noexcept;
     bool calculateCell(gridCell& cell, const Vec3& position) const noexcept;
     const occupiedCell* findCell(const gridCell& cell) const noexcept;
     queryRange candidateRange(const Vec3& position, Real radius) const;
 
-    Vec3 origin_{Vec3::zero()}; ///< Minimum point coordinate used for quantization.
+    Vec3 origin_{Vec3::zero()}; ///< Origin of the configured grid.
     gridCell maximumCell_{};   ///< Largest occupied coordinate on each axis.
-    Real inverseCellSize_{1.0}; ///< Reciprocal cell size, where representable.
+    Vec3 inverseCellSize_{1.0}; ///< Reciprocal cell sizes, where representable.
     bool unboundedCells_{false}; ///< Build requires conservative all-point queries.
+    std::array<int, 3> boundedSize_{}; ///< Zero for the unbounded point-grid layout.
+    math::periodicDomain periodicDomain_{};
     std::vector<gridPoint> entries_; ///< Owned original-index entries sorted by cell.
     std::vector<occupiedCell> cells_; ///< Compact occupied-cell ranges.
 };

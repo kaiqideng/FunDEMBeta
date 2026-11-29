@@ -168,6 +168,15 @@ void checkEmptyInvalidAndExtreme()
         invalid([&] { fundem::cpu::findPointPairs(one, {point}, 1.0); }, "Point-pair validation missed a nonfinite second-set point.");
         invalid([&] { grid.forEachCandidate(point, 1.0, [](int) {}); }, "Grid accepted a nonfinite query position.");
     }
+    const auto position = [&](int index) -> const Vec3& { return one[index]; };
+    const fundem::math::periodicDomain zeroPeriod{{}, {0.0, 1.0, 1.0}, {true, false, false}};
+    invalid([&] { grid.build(one.size(), position, 1.0, {}, {1, 1, 1}, zeroPeriod); },
+            "Bounded grid accepted a zero-length periodic axis.");
+    grid.build(one.size(), position, 1.0, {}, {1, 1, 1}, {});
+    for (Real radius : {-1.0, infinity, nan})
+        invalid([&] { grid.forEachCandidate({}, radius, [](int) {}); }, "Bounded grid accepted an invalid query radius.");
+    invalid([&] { grid.forEachCandidate({nan, 0, 0}, 1.0, [](int) {}); }, "Bounded grid accepted a nonfinite query position.");
+
     // Finite input outside int64 cell coordinates must fall back conservatively,
     // never wrap indices, lose pairs, or enumerate an astronomical empty range.
     const std::vector<Vec3> extremes{{1e100, 0, 0}, {1e100, 0, 0}, {-1e100, 0, 0}, {0, 0, 0}};

@@ -1,6 +1,6 @@
 /**
  * @file sphFunctions.h
- * @brief Provides shared WCSPH interaction, boundary, and neighbor-search formulas.
+ * @brief Provides shared WCSPH interaction and boundary formulas.
  */
 #pragma once
 
@@ -474,56 +474,6 @@ FUNDEM_MATH_HD inline void calculateVirtualParticlePositionAndNormal(Vec3& posit
 FUNDEM_MATH_HD inline Vec3 calculateVirtualParticleVelocity(const Vec3& ownerVelocity, const Vec3& ownerAngularVelocity, const Vec3& leverArm) noexcept
 {
     return ownerVelocity + math::cross(ownerAngularVelocity, leverArm);
-}
-
-/** Maps a visited cell back into its periodic axis, without duplicating cells. */
-FUNDEM_MATH_HD inline int SPHGridCell(int coordinate, int size, bool periodic) noexcept
-{
-    if (!periodic)
-        return coordinate;
-    const int cell = coordinate % size;
-    return cell < 0 ? cell + size : cell;
-}
-
-/** Returns a finite cell span; a wide periodic query visits the entire axis once. */
-FUNDEM_MATH_HD inline void SPHGridAxisRange(int& begin, int& end, math::Real coordinate, math::Real extent, int size, bool periodic) noexcept
-{
-    if (periodic)
-    {
-        if (2.0 * extent + 1.0 >= size)
-        {
-            begin = 0;
-            end = size - 1;
-            return;
-        }
-        if (!math::isFinite(coordinate) || extent != extent || extent < 0.0)
-        {
-            begin = end = 0;
-            return;
-        }
-        if (coordinate < 0.0 || coordinate >= size)
-        {
-            coordinate = ::fmod(coordinate, static_cast<Real>(size));
-            if (coordinate < 0.0)
-                coordinate += size;
-        }
-        Real lower = math::detail::floor(coordinate - extent);
-        Real upper = math::detail::floor(coordinate + extent);
-        if (upper >= static_cast<Real>(std::numeric_limits<int>::max()))
-        {
-            // Translate the entire wrapped range to equivalent indices before narrowing.
-            lower -= size;
-            upper -= size;
-        }
-        begin = static_cast<int>(lower);
-        end = static_cast<int>(upper);
-        if (end - begin >= size)
-            end = begin + size - 1;
-        return;
-    }
-    const math::Real lower = coordinate - extent, upper = coordinate + extent;
-    begin = lower >= size ? size - 1 : (lower > 0.0 ? static_cast<int>(math::detail::floor(lower)) : 0);
-    end = upper >= size ? size - 1 : (upper > 0.0 ? static_cast<int>(math::detail::floor(upper)) : 0);
 }
 
 } // namespace fundem::execution

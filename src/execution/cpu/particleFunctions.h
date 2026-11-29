@@ -6,6 +6,7 @@
 
 #include "execution/cpu/parallelPolicy.h"
 #include "interaction/interactionContainer.h"
+#include "interaction/neighborRange.h"
 #include "particle/LSParticle.h"
 
 #include <numeric>
@@ -13,12 +14,6 @@
 
 namespace fundem::cpu
 {
-
-/** Compressed interaction indices incident to each particle. */
-struct interactionAdjacency {
-    std::vector<int> offsets_;            ///< Particle range offsets with one sentinel.
-    std::vector<int> interactionIndices_; ///< Flattened incident contact or bond indices.
-};
 
 /** Builds a compressed particle-to-interaction adjacency from active interaction flags. */
 template <class IndexGetter> interactionAdjacency buildInteractionAdjacency(int particleCount, const std::vector<unsigned char>& active, IndexGetter indexGetter)

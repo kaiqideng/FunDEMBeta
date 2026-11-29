@@ -1,6 +1,7 @@
 #include "contactDetectionKernel.cuh"
 
 #include "atomicKernel.cuh"
+#include "spatialGridKernel.cuh"
 #include "execution/contactDetection.h"
 
 namespace fundem::cuda
@@ -15,6 +16,7 @@ using detail::contactOutputDeviceView;
 using detail::levelSetGeometryDeviceView;
 using detail::levelSetParticleDeviceView;
 using detail::particleDeviceView;
+using detail::spatialGridSearch;
 using detail::surfaceNodeMappingDeviceView;
 
 template <class ParticleStorage> particleDeviceView makeParticleDeviceView(const ParticleStorage& particles) noexcept
@@ -76,142 +78,6 @@ __device__ int spatialGridLevelIndex(math::Real diameter, const spatialGridDevic
     }
     return spatialGrid.levelCount_ - 1;
 }
-
-__device__ bool spatialGridRange(int3& cellPositionBegin, int3& cellPositionEnd, const math::Vec3& position, math::Real queryRadius, const spatialGridDeviceView& spatialGrid, int levelIndex) noexcept
-{
-    const spatialGridLevel& level = spatialGrid.levels_[levelIndex];
-    const math::Vec3 local = math::hadamardProduct(position - spatialGrid.minimumBoundary_, level.inverseCellSize_);
-    const math::Vec3 extent = (queryRadius + 0.5 * level.maximumDiameter_) * level.inverseCellSize_;
-    cellPositionBegin =
-        make_int3(static_cast<int>(math::detail::floor(local.x - extent.x)), static_cast<int>(math::detail::floor(local.y - extent.y)), static_cast<int>(math::detail::floor(local.z - extent.z)));
-    cellPositionEnd =
-        make_int3(static_cast<int>(math::detail::floor(local.x + extent.x)), static_cast<int>(math::detail::floor(local.y + extent.y)), static_cast<int>(math::detail::floor(local.z + extent.z)));
-    cellPositionBegin.x = cellPositionBegin.x < 0 ? 0 : (cellPositionBegin.x < level.size_.x ? cellPositionBegin.x : level.size_.x - 1);
-    cellPositionBegin.y = cellPositionBegin.y < 0 ? 0 : (cellPositionBegin.y < level.size_.y ? cellPositionBegin.y : level.size_.y - 1);
-    cellPositionBegin.z = cellPositionBegin.z < 0 ? 0 : (cellPositionBegin.z < level.size_.z ? cellPositionBegin.z : level.size_.z - 1);
-    cellPositionEnd.x = cellPositionEnd.x < 0 ? 0 : (cellPositionEnd.x < level.size_.x ? cellPositionEnd.x : level.size_.x - 1);
-    cellPositionEnd.y = cellPositionEnd.y < 0 ? 0 : (cellPositionEnd.y < level.size_.y ? cellPositionEnd.y : level.size_.y - 1);
-    cellPositionEnd.z = cellPositionEnd.z < 0 ? 0 : (cellPositionEnd.z < level.size_.z ? cellPositionEnd.z : level.size_.z - 1);
-    return true;
-}
-
-__device__ int findSpatialGridCell(const spatialGridDeviceView& spatialGrid, int levelIndex, int hash) noexcept
-{
-    int begin = spatialGrid.levels_[levelIndex].occupiedCellBegin_;
-    int end = spatialGrid.levels_[levelIndex].occupiedCellEnd_;
-    while (begin < end)
-    {
-        const int middle = begin + (end - begin) / 2;
-        if (spatialGrid.cellHash_[middle] < hash)
-        {
-            begin = middle + 1;
-        }
-        else
-        {
-            end = middle;
-        }
-    }
-    return begin < spatialGrid.levels_[levelIndex].occupiedCellEnd_ && spatialGrid.cellHash_[begin] == hash ? begin : -1;
-}
-
-class spatialGridSearch
-{
-public:
-    __device__ spatialGridSearch(const spatialGridDeviceView& spatialGrid, const math::Vec3& position, math::Real queryRadius, int firstLevel) noexcept
-        : spatialGrid_(spatialGrid), position_(position), queryRadius_(queryRadius), nextLevel_(firstLevel)
-    {}
-
-    // Preserve the call boundary: the sm_120 regression exposed an incorrectly
-    // uniformized per-thread write counter when this traversal was inlined.
-    __device__ __noinline__ bool next(int& particleIndex, int& levelIndex) noexcept
-    {
-        for (;;)
-        {
-            if (sortedIndex_ < sortedEnd_)
-            {
-                particleIndex = spatialGrid_.particleIndex_[sortedIndex_++];
-                levelIndex = currentLevel_;
-                return true;
-            }
-            if (loadNextOccupiedCell())
-            {
-                continue;
-            }
-            if (!beginNextLevel())
-            {
-                return false;
-            }
-        }
-    }
-
-private:
-    __device__ bool beginNextLevel() noexcept
-    {
-        while (nextLevel_ < spatialGrid_.levelCount_)
-        {
-            currentLevel_ = nextLevel_++;
-            if (spatialGridRange(cellPositionBegin_, cellPositionEnd_, position_, queryRadius_, spatialGrid_, currentLevel_))
-            {
-                cellPosition_ = cellPositionBegin_;
-                cellPositionValid_ = true;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    __device__ bool loadNextOccupiedCell() noexcept
-    {
-        const spatialGridLevel& level = spatialGrid_.levels_[currentLevel_];
-        while (cellPositionValid_)
-        {
-            const int hash = math::linearIndex(cellPosition_.x, cellPosition_.y, cellPosition_.z, level.size_.x, level.size_.y);
-            advanceCellPosition();
-            const int cellIndex = findSpatialGridCell(spatialGrid_, currentLevel_, hash);
-            if (cellIndex >= 0)
-            {
-                sortedIndex_ = spatialGrid_.cellSortedParticleIndexBegin_[cellIndex];
-                sortedEnd_ = spatialGrid_.cellSortedParticleIndexEnd_[cellIndex];
-                return true;
-            }
-        }
-        return false;
-    }
-
-    __device__ void advanceCellPosition() noexcept
-    {
-        if (cellPosition_.x < cellPositionEnd_.x)
-        {
-            ++cellPosition_.x;
-            return;
-        }
-        cellPosition_.x = cellPositionBegin_.x;
-        if (cellPosition_.y < cellPositionEnd_.y)
-        {
-            ++cellPosition_.y;
-            return;
-        }
-        cellPosition_.y = cellPositionBegin_.y;
-        if (cellPosition_.z < cellPositionEnd_.z)
-        {
-            ++cellPosition_.z;
-            return;
-        }
-        cellPositionValid_ = false;
-    }
-
-    const spatialGridDeviceView& spatialGrid_;
-    math::Vec3 position_;
-    math::Real queryRadius_{0.0};
-    int nextLevel_{0};
-    int currentLevel_{0};
-    int3 cellPositionBegin_{0, 0, 0};
-    int3 cellPositionEnd_{0, 0, 0};
-    int3 cellPosition_{0, 0, 0};
-    int sortedIndex_{0};
-    int sortedEnd_{0};
-    bool cellPositionValid_{false};
-};
 
 __device__ void restoreContactHistory(math::Vec3& slidingSpringDeformation,
                                       math::Vec3& rollingSpringDeformation,

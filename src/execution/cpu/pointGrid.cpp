@@ -1,7 +1,5 @@
 #include "pointGrid.h"
 
-#include "parallelPolicy.h"
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -107,7 +105,7 @@ void pointGrid::build(const std::vector<Vec3>& positions, Real cellSize)
     if (invalid)
         throw std::invalid_argument("Point positions must be finite.");
     origin_ = {minimumX, minimumY, minimumZ};
-    inverseCellSize_ = 1.0 / cellSize;
+    inverseCellSize_ = Vec3{1.0 / cellSize};
     entries_.resize(positions.size());
     int overflow = 0;
 #if defined(_OPENMP)
@@ -123,10 +121,52 @@ void pointGrid::build(const std::vector<Vec3>& positions, Real cellSize)
     if (unboundedCells_)
         for (auto& entry : entries_)
             entry.cell_ = {};
+    finishBuild(count);
+}
+
+void pointGrid::configureBounded(std::size_t count, Real cellSize, const Vec3& minimumBoundary,
+                                Vec3 maximumBoundary, const math::periodicDomain& periodicDomain)
+{
+    if (!math::isFinite(cellSize) || cellSize <= 0.0)
+        throw std::invalid_argument("Bounded point-grid cell size must be finite and positive.");
+    if (!periodicDomain.valid())
+        throw std::invalid_argument("Bounded point-grid periodic axes require finite origins and positive finite lengths.");
+    requireIndexable(count);
+    clear();
+    origin_ = minimumBoundary;
+    inverseCellSize_ = Vec3{1.0 / cellSize};
+    periodicDomain_ = periodicDomain;
+    for (int axis = 0; axis < 3; ++axis)
+        if (periodicDomain_.periodicAxes_[axis])
+        {
+            origin_[axis] = periodicDomain_.minimum_[axis];
+            maximumBoundary[axis] = origin_[axis] + periodicDomain_.length_[axis];
+        }
+
+    const Vec3 extent = math::hadamardProduct(maximumBoundary - origin_, inverseCellSize_);
+    constexpr int maximumIndex = std::numeric_limits<int>::max();
+    int cellCount = 1;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!math::isFinite(extent[axis]) || extent[axis] < 0.0 || extent[axis] > maximumIndex)
+            throw std::length_error("Bounded point-grid dimensions are out of range.");
+        const int size = std::max(1, static_cast<int>(std::ceil(extent[axis])));
+        if (size > maximumIndex / cellCount)
+            throw std::length_error("Bounded point grid has too many cells to index.");
+        boundedSize_[axis] = size;
+        cellCount *= size;
+        if (periodicDomain_.periodicAxes_[axis])
+            inverseCellSize_[axis] = size / periodicDomain_.length_[axis];
+    }
+    entries_.resize(count);
+}
+
+void pointGrid::finishBuild(int count)
+{
     std::sort(entries_.begin(), entries_.end(), [](const auto& left, const auto& right) {
         return left.cell_ == right.cell_ ? left.pointIndex_ < right.pointIndex_ : left.cell_ < right.cell_;
     });
-    cells_.reserve(positions.size());
+    cells_.reserve(entries_.size());
     for (int begin = 0; begin < count;)
     {
         int end = begin + 1;
@@ -141,11 +181,21 @@ void pointGrid::build(const std::vector<Vec3>& positions, Real cellSize)
     }
 }
 
+pointGrid::gridCell pointGrid::boundedCell(const Vec3& position) const noexcept
+{
+    const Vec3 local = math::hadamardProduct(periodicDomain_.wrapPosition(position) - origin_, inverseCellSize_);
+    const auto clampCoordinate = [](Real coordinate, int size) {
+        return coordinate >= size ? size - 1 : (coordinate > 0.0 ? static_cast<int>(std::floor(coordinate)) : 0);
+    };
+    return {clampCoordinate(local.x, boundedSize_[0]),
+            clampCoordinate(local.y, boundedSize_[1]),
+            clampCoordinate(local.z, boundedSize_[2])};
+}
+
 bool pointGrid::calculateCell(gridCell& cell, const Vec3& position) const noexcept
 {
-    return cellCoordinate(cell.x_, (position.x - origin_.x) * inverseCellSize_) &&
-           cellCoordinate(cell.y_, (position.y - origin_.y) * inverseCellSize_) &&
-           cellCoordinate(cell.z_, (position.z - origin_.z) * inverseCellSize_);
+    const Vec3 local = math::hadamardProduct(position - origin_, inverseCellSize_);
+    return cellCoordinate(cell.x_, local.x) && cellCoordinate(cell.y_, local.y) && cellCoordinate(cell.z_, local.z);
 }
 
 const pointGrid::occupiedCell* pointGrid::findCell(const gridCell& cell) const noexcept
@@ -159,13 +209,34 @@ pointGrid::queryRange pointGrid::candidateRange(const Vec3& position, Real radiu
     requireRadius(radius);
     if (!math::isFinite(position))
         throw std::invalid_argument("Point query position must be finite.");
+
+    if (boundedSize_[0] != 0)
+    {
+        const Vec3 local = math::hadamardProduct(periodicDomain_.wrapPosition(position) - origin_, inverseCellSize_);
+        const Vec3 extent = radius * inverseCellSize_;
+        int lower[3], upper[3], wrapSize[3]{};
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const int size = boundedSize_[axis];
+            math::gridAxisRange(lower[axis], upper[axis], local[axis], extent[axis], size, periodicDomain_.periodicAxes_[axis]);
+            if (lower[axis] < 0 || upper[axis] >= size)
+                wrapSize[axis] = size;
+        }
+        queryRange range;
+        range.lower_ = {lower[0], lower[1], lower[2]};
+        range.upper_ = {upper[0], upper[1], upper[2]};
+        range.wrapSize_ = {wrapSize[0], wrapSize[1], wrapSize[2]};
+        range.empty_ = cells_.empty() || lower[0] > upper[0] || lower[1] > upper[1] || lower[2] > upper[2];
+        return range;
+    }
+
     queryRange range;
     if (cells_.empty())
         return range;
     range.empty_ = false;
     gridCell center;
     std::int64_t distance;
-    if (unboundedCells_ || !calculateCell(center, position) || !cellCoordinate(distance, std::ceil(radius * inverseCellSize_)))
+    if (unboundedCells_ || !calculateCell(center, position) || !cellCoordinate(distance, std::ceil(radius * inverseCellSize_.x)))
     {
         range.scanOccupied_ = range.all_ = true;
         return range;
@@ -215,8 +286,10 @@ void pointGrid::clear() noexcept
 {
     origin_ = Vec3::zero();
     maximumCell_ = {};
-    inverseCellSize_ = 1.0;
+    inverseCellSize_ = Vec3{1.0};
     unboundedCells_ = false;
+    boundedSize_ = {};
+    periodicDomain_ = {};
     entries_.clear();
     cells_.clear();
 }

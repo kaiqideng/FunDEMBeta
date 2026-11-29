@@ -1,6 +1,6 @@
 #include "sphInteractionKernel.cuh"
 #include "thrustTemporaryStorage.cuh"
-#include "math/Indexing.h"
+#include "spatialGridKernel.cuh"
 
 #include "atomicKernel.cuh"
 #include "data/HostAoSDeviceSoA.h"
@@ -22,17 +22,7 @@ namespace
 
 constexpr int blockSize = 256;
 
-struct readNeighborDisplacement {
-    const math::Vec3* fluid_;
-    const math::Vec3* boundary_;
-    const math::Vec3* reference_;
-    int fluidCount_;
-    __host__ __device__ math::Real operator()(int index) const noexcept
-    {
-        const math::Vec3 position = index < fluidCount_ ? fluid_[index] : boundary_[index - fluidCount_];
-        return finiteSPHSquaredDisplacement(position, reference_[index]);
-    }
-};
+using detail::spatialGridSearch;
 
 struct readFluidState {
     const math::Vec3* velocity_{nullptr};
@@ -63,22 +53,18 @@ struct combineFluidStateStatistics {
     }
 };
 
-struct readBoundaryMotion {
+constexpr math::Real invalidBoundaryTravel = std::numeric_limits<math::Real>::infinity();
+
+struct readBoundaryTravel {
     const math::Vec3* velocity_{nullptr};
     const math::Vec3* acceleration_{nullptr};
+    math::Real duration_{0.0};
 
-    __host__ __device__ BoundaryMotionStatistics operator()(int index) const noexcept
+    __host__ __device__ math::Real operator()(int index) const noexcept
     {
-        return evaluateMotionStatistics(velocity_[index], acceleration_[index]);
-    }
-};
-
-struct combineBoundaryMotionStatistics {
-    __host__ __device__ BoundaryMotionStatistics operator()(const BoundaryMotionStatistics& first, const BoundaryMotionStatistics& second) const noexcept
-    {
-        return {first.maximumVelocity_ > second.maximumVelocity_ ? first.maximumVelocity_ : second.maximumVelocity_,
-                first.maximumAcceleration_ > second.maximumAcceleration_ ? first.maximumAcceleration_ : second.maximumAcceleration_,
-                first.invalidValueCount_ + second.invalidValueCount_};
+        const math::Real travel = math::norm(velocity_[index]) * duration_ +
+                                  0.5 * math::norm(acceleration_[index]) * duration_ * duration_;
+        return math::isFinite(travel) ? travel : invalidBoundaryTravel;
     }
 };
 
@@ -108,97 +94,6 @@ ConstLSParticleKinematicsView makeLSParticleKinematicsView(const LSParticleConta
             particles.device<rigidBody::velocityField>(),
             particles.device<rigidBody::angularVelocityField>()};
 }
-
-class uniformSpatialGridSearch
-{
-public:
-    __device__ uniformSpatialGridSearch(const spatialGridContainer::const_device_type& spatialGrid,
-                                        const math::Vec3& position,
-                                        math::Real queryRadius,
-                                        const math::periodicDomain& periodicDomain) noexcept
-        : spatialGrid_(spatialGrid), periodicDomain_(periodicDomain)
-    {
-        const spatialGridLevel& level = spatialGrid_.levels_[0];
-        const math::Vec3 local = math::hadamardProduct(periodicDomain_.wrapPosition(position) - spatialGrid_.minimumBoundary_, level.inverseCellSize_);
-        const math::Vec3 extent = queryRadius * level.inverseCellSize_;
-        execution::SPHGridAxisRange(cellBegin_.x, cellEnd_.x, local.x, extent.x, level.size_.x, periodicDomain_.periodicAxes_[0]);
-        execution::SPHGridAxisRange(cellBegin_.y, cellEnd_.y, local.y, extent.y, level.size_.y, periodicDomain_.periodicAxes_[1]);
-        execution::SPHGridAxisRange(cellBegin_.z, cellEnd_.z, local.z, extent.z, level.size_.z, periodicDomain_.periodicAxes_[2]);
-        cell_ = cellBegin_;
-    }
-
-    __device__ bool next(int& particleIndex) noexcept
-    {
-        for (;;)
-        {
-            if (sortedIndex_ < sortedEnd_)
-            {
-                particleIndex = spatialGrid_.particleIndex_[sortedIndex_++];
-                return true;
-            }
-            if (!loadNextCell())
-            {
-                return false;
-            }
-        }
-    }
-
-private:
-    __device__ bool loadNextCell() noexcept
-    {
-        const spatialGridLevel& level = spatialGrid_.levels_[0];
-        while (cellValid_)
-        {
-            const int hash = math::linearIndex(execution::SPHGridCell(cell_.x, level.size_.x, periodicDomain_.periodicAxes_[0]),
-                                               execution::SPHGridCell(cell_.y, level.size_.y, periodicDomain_.periodicAxes_[1]),
-                                               execution::SPHGridCell(cell_.z, level.size_.z, periodicDomain_.periodicAxes_[2]),
-                                               level.size_.x,
-                                               level.size_.y);
-            advanceCell();
-            const int cellIndex = level.occupiedCellBegin_ + hash;
-            const int sortedIndex = spatialGrid_.cellSortedParticleIndexBegin_[cellIndex];
-            const int sortedEnd = spatialGrid_.cellSortedParticleIndexEnd_[cellIndex];
-            if (sortedIndex >= 0 && sortedEnd > sortedIndex)
-            {
-                sortedIndex_ = sortedIndex;
-                sortedEnd_ = sortedEnd;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    __device__ void advanceCell() noexcept
-    {
-        if (cell_.x < cellEnd_.x)
-        {
-            ++cell_.x;
-            return;
-        }
-        cell_.x = cellBegin_.x;
-        if (cell_.y < cellEnd_.y)
-        {
-            ++cell_.y;
-            return;
-        }
-        cell_.y = cellBegin_.y;
-        if (cell_.z < cellEnd_.z)
-        {
-            ++cell_.z;
-            return;
-        }
-        cellValid_ = false;
-    }
-
-    const spatialGridContainer::const_device_type& spatialGrid_;
-    const math::periodicDomain& periodicDomain_;
-    int3 cellBegin_{0, 0, 0};
-    int3 cellEnd_{0, 0, 0};
-    int3 cell_{0, 0, 0};
-    int sortedIndex_{0};
-    int sortedEnd_{0};
-    bool cellValid_{true};
-};
 
 __global__ void accumulateVirtualParticleVelocityKernel(virtualParticle::device_type virtualParticles,
                                                          ConstLSParticleKinematicsView LSParticles,
@@ -306,14 +201,13 @@ __global__ void addSPHForceAndTorqueKernel(math::Vec3* forces,
     torques[owner] += hydraulic[owner].torque_;
 }
 
-__global__ void prepareSPHDensityAndFreeSurfaceKernel(SPHParticle::device_type particles,
-                                                      const math::Vec3* wallPositions,
-                                                      const math::Real* wallVolumes,
-                                                      spatialGridContainer::const_device_type particleSpatialGrid,
-                                                      spatialGridContainer::const_device_type virtualParticleSpatialGrid,
-                                                      FluidInteractionParameters parameters,
-                                                      math::Real neighborSearchRadius,
-                                                      math::Real* newDensities)
+__global__ void classifySPHFreeSurfaceKernel(SPHParticle::device_type particles,
+                                              const math::Vec3* wallPositions,
+                                              const math::Real* wallVolumes,
+                                              spatialGridContainer::const_device_type particleSpatialGrid,
+                                              spatialGridContainer::const_device_type virtualParticleSpatialGrid,
+                                              FluidInteractionParameters parameters,
+                                              math::Real neighborSearchRadius)
 {
     const int particleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (particleIndex >= particles.size_)
@@ -321,14 +215,10 @@ __global__ void prepareSPHDensityAndFreeSurfaceKernel(SPHParticle::device_type p
 
     const auto& periodicDomain = parameters.periodicDomain_;
     const auto position = particles.position_[particleIndex];
-    const bool reinitializeDensity = particles.constrained_[particleIndex] == 0;
     const math::Real smoothingLength = parameters.smoothingLength_;
-    const math::Real supportRadius = 2.0 * smoothingLength;
-    const math::Real referenceVolume = parameters.particleMass_ / parameters.referenceDensity_;
     math::Real positionDivergence = 0.0;
-    math::Real kernelSum = execution::wendlandKernel3D(0.0, smoothingLength);
 
-    uniformSpatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    spatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     int neighborIndex = -1;
     while (particleSearch.next(neighborIndex))
     {
@@ -337,41 +227,59 @@ __global__ void prepareSPHDensityAndFreeSurfaceKernel(SPHParticle::device_type p
         const auto separation = periodicDomain.minimumImage(position - particles.position_[neighborIndex]);
         const math::Real neighborVolume = parameters.particleMass_ / execution::nonZeroDensity(particles.density_[neighborIndex]);
         positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, neighborVolume, smoothingLength);
-        if (reinitializeDensity)
-        {
-            const math::Real distance = math::norm(separation);
-            if (!(distance >= supportRadius))
-                kernelSum += execution::wendlandKernel3D(distance, smoothingLength);
-        }
     }
 
-    uniformSpatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    spatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     while (wallSearch.next(neighborIndex))
     {
         const auto separation = periodicDomain.minimumImage(position - wallPositions[neighborIndex]);
-        const math::Real volume = wallVolumes[neighborIndex];
-        positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, volume, smoothingLength);
-        if (reinitializeDensity)
-            kernelSum += volume / referenceVolume * execution::wendlandKernel3D(math::norm(separation), smoothingLength);
+        positionDivergence += execution::freeSurfacePositionDivergenceContribution(separation, wallVolumes[neighborIndex], smoothingLength);
     }
 
     particles.freeSurface_[particleIndex] = execution::isFreeSurface(positionDivergence) ? 1 : 0;
-    if (reinitializeDensity)
-        newDensities[particleIndex] = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
 }
 
-__global__ void commitSPHReinitializedDensityKernel(SPHParticle::device_type particles,
-                                                    const math::Real* newDensities,
-                                                    math::Real referenceDensity,
-                                                    math::Real soundSpeed)
+__global__ void reinitializeSPHDensityKernel(SPHParticle::device_type particles,
+                                              const math::Vec3* wallPositions,
+                                              const math::Real* wallVolumes,
+                                              spatialGridContainer::const_device_type particleSpatialGrid,
+                                              spatialGridContainer::const_device_type virtualParticleSpatialGrid,
+                                              FluidInteractionParameters parameters,
+                                              math::Real neighborSearchRadius)
 {
     const int particleIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (particleIndex >= particles.size_ || particles.constrained_[particleIndex] != 0)
         return;
 
-    const math::Real density = newDensities[particleIndex];
+    const auto& periodicDomain = parameters.periodicDomain_;
+    const auto position = particles.position_[particleIndex];
+    const math::Real smoothingLength = parameters.smoothingLength_;
+    const math::Real supportRadius = 2.0 * smoothingLength;
+    const math::Real referenceVolume = parameters.particleMass_ / parameters.referenceDensity_;
+    math::Real kernelSum = execution::wendlandKernel3D(0.0, smoothingLength);
+
+    spatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    int neighborIndex = -1;
+    while (particleSearch.next(neighborIndex))
+    {
+        if (neighborIndex == particleIndex)
+            continue;
+        const auto separation = periodicDomain.minimumImage(position - particles.position_[neighborIndex]);
+        const math::Real distance = math::norm(separation);
+        if (!(distance >= supportRadius))
+            kernelSum += execution::wendlandKernel3D(distance, smoothingLength);
+    }
+
+    spatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    while (wallSearch.next(neighborIndex))
+    {
+        const auto separation = periodicDomain.minimumImage(position - wallPositions[neighborIndex]);
+        kernelSum += wallVolumes[neighborIndex] / referenceVolume * execution::wendlandKernel3D(math::norm(separation), smoothingLength);
+    }
+
+    const math::Real density = execution::reinitializedDensity(kernelSum, parameters.latticeKernelSum3D_, parameters.referenceDensity_);
     particles.density_[particleIndex] = density;
-    particles.pressure_[particleIndex] = execution::computePressureFromDensity(density, referenceDensity, soundSpeed);
+    particles.pressure_[particleIndex] = execution::computePressureFromDensity(density, parameters.referenceDensity_, parameters.soundSpeed_);
 }
 
 __global__ void computeSPHDensityRateKernel(SPHParticle::device_type particles,
@@ -401,7 +309,7 @@ __global__ void computeSPHDensityRateKernel(SPHParticle::device_type particles,
     const math::Real pressure = particles.pressure_[particleIndex];
     math::Real densityRate = 0.0;
 
-    uniformSpatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
+    spatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
     int neighborIndex = -1;
     while (particleSearch.next(neighborIndex))
     {
@@ -423,7 +331,7 @@ __global__ void computeSPHDensityRateKernel(SPHParticle::device_type particles,
                                                             parameters.soundSpeed_);
     }
 
-    uniformSpatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
+    spatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, parameters.periodicDomain_);
     while (wallSearch.next(neighborIndex))
     {
         densityRate += execution::calculateWallDensityRate(position,
@@ -472,7 +380,7 @@ __global__ void updateSPHViscousForceKernel(SPHParticle::device_type particles,
     const auto viscosity = parameters.dynamicViscosity_;
     math::Vec3 acceleration = math::Vec3::zero();
 
-    uniformSpatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    spatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     int neighborIndex = -1;
     while (particleSearch.next(neighborIndex))
     {
@@ -484,7 +392,7 @@ __global__ void updateSPHViscousForceKernel(SPHParticle::device_type particles,
             mass, viscosity, smoothingLength);
     }
 
-    uniformSpatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    spatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     while (wallSearch.next(neighborIndex))
     {
         const auto wallPosition = periodicDomain.imagePosition(virtualParticles.position_[neighborIndex], position);
@@ -520,7 +428,7 @@ __global__ void updateSPHPressureForceKernel(SPHParticle::device_type particles,
     const auto smoothingLength = parameters.smoothingLength_;
     math::Vec3 acceleration = math::Vec3::zero();
 
-    uniformSpatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    spatialGridSearch particleSearch(particleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     int neighborIndex = -1;
     while (particleSearch.next(neighborIndex))
     {
@@ -532,7 +440,7 @@ __global__ void updateSPHPressureForceKernel(SPHParticle::device_type particles,
             particles.pressure_[neighborIndex], mass, parameters.referenceDensity_, smoothingLength, parameters.soundSpeed_);
     }
 
-    uniformSpatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
+    spatialGridSearch wallSearch(virtualParticleSpatialGrid, position, neighborSearchRadius, periodicDomain);
     while (wallSearch.next(neighborIndex))
     {
         const auto wallPosition = periodicDomain.imagePosition(virtualParticles.position_[neighborIndex], position);
@@ -673,7 +581,7 @@ void launchAddSPHForceAndTorque(LSParticleContainer& particles, const FluidForce
 
 void launchPrepareSPHDensityAndFreeSurface(SPHParticleContainer& particles,
                                            const virtualParticleContainer& virtualParticles,
-                                           FluidNeighborhood& neighbors,
+                                           const FluidNeighborhood& neighbors,
                                            const FluidInteractionParameters& parameters,
                                            math::Real neighborSearchRadius,
                                            cudaStream_t stream)
@@ -682,17 +590,19 @@ void launchPrepareSPHDensityAndFreeSurface(SPHParticleContainer& particles,
     if (count <= 0)
         return;
 
-    auto* const newDensities = neighbors.deviceAdvectionDensities(particles.deviceCapacity());
     const auto particleFields = deviceFields(particles);
-    prepareSPHDensityAndFreeSurfaceKernel<<<blockCount(count), blockSize, 0, stream>>>(
-        particleFields, virtualParticles.device<pointMass::positionField>(), virtualParticles.device<virtualParticle::volumeField>(),
-        neighbors.fluidGrid().device(), neighbors.wallGrid().device(), parameters, neighborSearchRadius, newDensities);
-    host_device_detail::checkCuda(cudaGetLastError(), "prepareSPHDensityAndFreeSurfaceKernel launch");
+    const auto* wallPositions = virtualParticles.device<pointMass::positionField>();
+    const auto* wallVolumes = virtualParticles.device<virtualParticle::volumeField>();
+    const auto particleGrid = neighbors.fluidGrid().device();
+    const auto wallGrid = neighbors.wallGrid().device();
+    classifySPHFreeSurfaceKernel<<<blockCount(count), blockSize, 0, stream>>>(
+        particleFields, wallPositions, wallVolumes, particleGrid, wallGrid, parameters, neighborSearchRadius);
+    host_device_detail::checkCuda(cudaGetLastError(), "classifySPHFreeSurfaceKernel launch");
 
-    // Every surface classification must finish reading old densities before the commit.
-    commitSPHReinitializedDensityKernel<<<blockCount(count), blockSize, 0, stream>>>(
-        particleFields, newDensities, parameters.referenceDensity_, parameters.soundSpeed_);
-    host_device_detail::checkCuda(cudaGetLastError(), "commitSPHReinitializedDensityKernel launch");
+    // Surface classification must finish reading old densities before any update.
+    reinitializeSPHDensityKernel<<<blockCount(count), blockSize, 0, stream>>>(
+        particleFields, wallPositions, wallVolumes, particleGrid, wallGrid, parameters, neighborSearchRadius);
+    host_device_detail::checkCuda(cudaGetLastError(), "reinitializeSPHDensityKernel launch");
 }
 
 void launchUpdateSPHDensity(SPHParticleContainer& particles,
@@ -793,37 +703,6 @@ void launchIntegrateSPHPosition(SPHParticleContainer& particles, math::Real time
     host_device_detail::checkCuda(cudaGetLastError(), "integrateSPHPositionKernel launch");
 }
 
-math::Real maximumSPHNeighborDisplacementSquared(const SPHParticleContainer& particles,
-                                                 const virtualParticleContainer& boundaries,
-                                                 const NeighborReferencePositionContainer& reference,
-                                                 cudaStream_t stream,
-                                                 bool checkBoundary)
-{
-    const auto fluidSize = particles.deviceSize();
-    const auto referenceSize = reference.deviceSize();
-    if (fluidSize > referenceSize || boundaries.deviceSize() != referenceSize - fluidSize)
-        return std::numeric_limits<math::Real>::infinity();
-
-    const auto checkedSize = checkBoundary ? referenceSize : fluidSize;
-    if (checkedSize == 0)
-        return 0.0;
-    if (checkedSize > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        return std::numeric_limits<math::Real>::infinity();
-
-    const int fluidCount = static_cast<int>(fluidSize);
-    const int count = static_cast<int>(checkedSize);
-    const readNeighborDisplacement read{particles.device<pointMass::positionField>(),
-                                        boundaries.device<pointMass::positionField>(),
-                                        reference.device<NeighborReferencePosition::positionField>(),
-                                        fluidCount};
-    const auto begin = thrust::make_counting_iterator(0);
-    thrustTemporaryStorage temporary;
-    const math::Real result = thrust::transform_reduce(thrust::cuda::par(temporary.allocator()).on(stream), begin, begin + count, read, math::Real{0.0}, thrust::maximum<math::Real>{});
-    temporary.check();
-    host_device_detail::checkCuda(cudaGetLastError(), "SPH neighbor-displacement reduction");
-    return result;
-}
-
 FluidStateStatistics calculateFluidStateStatistics(const SPHParticleContainer& particles, const math::Vec3& gravity, cudaStream_t stream)
 {
     const int count = static_cast<int>(particles.deviceSize());
@@ -848,20 +727,21 @@ FluidStateStatistics calculateFluidStateStatistics(const SPHParticleContainer& p
     return result;
 }
 
-BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticleContainer& particles, cudaStream_t stream)
+math::Real maximumBoundaryTravel(const virtualParticleContainer& boundaries, math::Real duration, cudaStream_t stream)
 {
-    const int count = static_cast<int>(particles.deviceSize());
+    const int count = static_cast<int>(boundaries.deviceSize());
     if (count <= 0)
     {
-        return {};
+        return 0.0;
     }
     const auto begin = thrust::make_counting_iterator(0);
-    const readBoundaryMotion read{particles.device<pointMass::velocityField>(), particles.device<virtualParticle::accelerationField>()};
+    const readBoundaryTravel read{boundaries.device<pointMass::velocityField>(),
+                                  boundaries.device<virtualParticle::accelerationField>(), duration};
     thrustTemporaryStorage temporary;
-    const BoundaryMotionStatistics result =
-        thrust::transform_reduce(thrust::cuda::par(temporary.allocator()).on(stream), begin, begin + count, read, BoundaryMotionStatistics{}, combineBoundaryMotionStatistics{});
+    const math::Real result =
+        thrust::transform_reduce(thrust::cuda::par(temporary.allocator()).on(stream), begin, begin + count, read, math::Real{0.0}, thrust::maximum<math::Real>{});
     temporary.check();
-    host_device_detail::checkCuda(cudaGetLastError(), "SPH kinematics-statistics reduction");
+    host_device_detail::checkCuda(cudaGetLastError(), "SPH boundary-travel reduction");
     return result;
 }
 

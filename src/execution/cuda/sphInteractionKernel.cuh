@@ -17,13 +17,6 @@
 namespace fundem::cuda
 {
 
-/** Reduces cached-grid displacement. Static walls may be skipped after validating the full reference layout. */
-math::Real maximumSPHNeighborDisplacementSquared(const SPHParticleContainer& particles,
-                                                 const virtualParticleContainer& boundaries,
-                                                 const NeighborReferencePositionContainer& reference,
-                                                 cudaStream_t stream,
-                                                 bool checkBoundary = true);
-
 /** Samples each wall point at the start of a solid step. The first step begins a new sum. */
 void launchAccumulateVirtualParticleVelocity(virtualParticleContainer& virtualParticles,
                                              const LSParticleContainer& LSParticles,
@@ -53,7 +46,7 @@ void launchAddSPHForceAndTorque(LSParticleContainer& particles, const FluidForce
 /** Classifies the free surface and reinitializes unconstrained fluid densities. */
 void launchPrepareSPHDensityAndFreeSurface(SPHParticleContainer& particles,
                                            const virtualParticleContainer& virtualParticles,
-                                           FluidNeighborhood& neighbors,
+                                           const FluidNeighborhood& neighbors,
                                            const FluidInteractionParameters& parameters,
                                            math::Real neighborSearchRadius,
                                            cudaStream_t stream = nullptr);
@@ -88,7 +81,7 @@ void launchIntegrateSPHVelocity(SPHParticleContainer& particles, const math::Vec
 void launchIntegrateSPHPosition(SPHParticleContainer& particles, math::Real timeStep, cudaStream_t stream = nullptr);
 /** Reduces current fluid statistics and synchronizes only the returned host result. */
 FluidStateStatistics calculateFluidStateStatistics(const SPHParticleContainer& particles, const math::Vec3& gravity, cudaStream_t stream = nullptr);
-/** Reduces current boundary statistics and synchronizes only the returned host result. */
-BoundaryMotionStatistics calculateBoundaryMotionStatistics(const virtualParticleContainer& particles, cudaStream_t stream = nullptr);
+/** Reduces the largest virtual-particle travel bound over the given duration. */
+math::Real maximumBoundaryTravel(const virtualParticleContainer& boundaries, math::Real duration, cudaStream_t stream = nullptr);
 
 } // namespace fundem::cuda

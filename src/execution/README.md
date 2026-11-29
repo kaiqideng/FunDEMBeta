@@ -141,9 +141,10 @@ the corresponding wall reaction at advection preparation.
 pressure contributions at each acoustic midpoint. Both stages use the
 shared fluid and wall pair formulas.
 
-The physical support remains `2h`. The solver reuses the neighbor search
-while the maximum displacement stays within half the search skin. The same
-per-particle diagnostic rules feed the host and CUDA reductions.
+The solver builds the search once at advection start and reuses it
+throughout the interval. The predictive skin expands the candidate range.
+Pair interactions use current separation and physical support `2h`.
+The same acoustic-endpoint diagnostic rules feed the host and CUDA reductions.
 [Shared SPH state](../interaction/sphInteraction.h)
 
 The fluid advances with drift–kick–drift (DKD), and solid DEM uses

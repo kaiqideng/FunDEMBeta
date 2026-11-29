@@ -187,7 +187,7 @@ The solver groups its state by stage and lifetime.
 | `Fluid` | Groups the fluid particle container `particles_` with the validated uniform settings `properties_`. `FluidProperties` derives constants and current stage parameters. |
 | `TimeInterval` | Stability limit, quantized duration and integer interval; reused for acoustic and advection steps. |
 | `StepState` | Stability intervals, reduced fluid statistics and the active acoustic and advection progress. |
-| `FluidNeighborhood` | CPU fluid and wall neighbor rows, CUDA fluid and wall grids, reference positions for search reuse, and staged densities for advection preparation. |
+| `FluidNeighborhood` | CPU fluid and wall candidate rows and CUDA fluid and wall grids. |
 | `VirtualParticleMotion` | Host owner ranges and operations on virtual-particle kinematics. |
 | `hydraulicLoads_` | Held fluid force and world torque per LS owner. |
 | `OutputSnapshot` | Reversible host fluid and wall buffers for a synchronized observation or solve completion. |
@@ -234,22 +234,23 @@ the proposed synchronization bound and source transitions can shorten the
 next accepted interval. Initialization rejects a DEM step that exceeds the
 acoustic or advection/viscous limit.
 
-At each advection start, `SPHDEM` refreshes the applicable boundary and source
-state and builds the fluid and virtual-wall search. One neighbor pass
-classifies the free surface from old densities and stages new densities.
-A separate pass writes density and pressure before
-`updateSPHViscousForce()` stores the viscous fluid and wall forces. The
-first density half-step uses the newly built search. At the other acoustic starts,
-it checks fluid displacement and includes wall displacement when the boundary
-can move. Both DKD half drifts check fluid displacement only because wall
-positions hold throughout each acoustic step.
+Initialization builds the search needed for the initial fluid loads. Each
+`prepareSPHAdvectionStep()` then builds the fluid and virtual-wall search
+once at the start of its interval. The first neighbor pass classifies the
+free surface from old densities. The second pass computes the kernel sum
+and writes density and pressure directly for unconstrained particles.
+`updateSPHViscousForce()` then stores the viscous contributions. Jet emission and changed opening masks restart
+advection. Other acoustic starts and both DKD half drifts reuse its search.
 
-The search skin comes from maximum fluid and wall velocities and accelerations.
-Stationary walls supply zero speed and acceleration through the existing
-static-boundary classification. Moving walls use their measured bounds.
-The displacement limit is half the skin. An exhausted limit, invalid
-references or changed population rebuild the search and capture new references.
-This preserves density, viscous prior force and the advection phase.
+The search radius is the physical support `2h` plus a predictive skin.
+The solver predicts fluid travel from its speed and acceleration bounds.
+For the wall allowance it takes the maximum predicted travel of any
+virtual particle over the same horizon, using that point's velocity and
+acceleration together. Stationary walls contribute zero. Both backends
+evaluate actual separations within candidate lists or grid cells. When
+actual relative motion exceeds the prediction, the search can miss
+eligible neighbors until the next build. Fluid state validity checks still
+run at acoustic endpoints.
 
 SPH uses drift-kick-drift (DKD) and two density half-steps. Solid DEM
 uses kick-drift-kick (KDK). At an acoustic boundary, SPH refreshes wall
@@ -389,8 +390,8 @@ the held fluid reaction.
 
 ## SPH Stage Coordination
 
-`SPHDEM` owns `FluidNeighborhood` for the search structures and their
-reuse checks. The first host search allocates compressed fluid and wall
+`SPHDEM` owns `FluidNeighborhood` for the search structures used throughout
+each advection interval. The first host search allocates compressed fluid and wall
 neighbor rows. CUDA stages query the neighborhood's two device grids.
 CPU stages are independent functions and receive the neighborhood where
 they need candidates. Backend stages share the physical parameters in
@@ -400,10 +401,10 @@ The solver owns uniform SPH configuration, time-step selection, advection/acoust
 
 The host and CUDA overloads of `advanceSPH()` follow the same DKD order.
 CPU runs the host fluid path. GPU and Hybrid run the CUDA fluid path.
-`prepareFluidAcousticStep()` updates wall quadrature as needed, calls
-`applySPHParticleConstraints()` at the acoustic start, and prepares or checks
-the neighborhood. Both paths advance density by half a step before the first
-`driftFluid()` and check fluid displacement at the end of each half drift.
+At the acoustic start, `advanceSPH()` updates wall quadrature and applies
+the source constraints. It calls `prepareSPHAdvectionStep()` to build the
+search at the start of an advection interval. Both paths advance density
+by half a step before the first position half drift.
 Between the drifts, `updateSPHPressureForce()` adds the pressure force and wall
 reaction to the stored viscous contributions. The full fluid velocity kick
 then precedes the midpoint constraint. The second half drift is followed by

@@ -191,7 +191,7 @@ private:
         Real maximumFluidVelocity_{0.0};     ///< Latest fluid speed bound.
         Real maximumFluidAcceleration_{0.0}; ///< Latest fluid acceleration bound.
         Real neighborSearchRadius_{0.0}; ///< Radius valid for the current neighborhood.
-        Real timeInAdvectionStep_{0.0};  ///< Represented time since the last grid rebuild.
+        Real timeInAdvectionStep_{0.0};  ///< Elapsed SPH time in the active advection interval.
         int couplingDEMSteps_{0};        ///< Length of the current leading interval, independent of the next acoustic plan.
         int completedDEMSteps_{0};       ///< Completed solid substeps and their complete left-endpoint kinematics.
 
@@ -241,21 +241,6 @@ private:
     void prepareSPHAdvectionStep(cpu::mode);
     /** Starts a device advection interval by rebuilding grids and density. */
     void prepareSPHAdvectionStep(gpu::mode, cudaStream_t stream);
-    /** Refreshes searches, density and viscous forces after population or boundary quadrature changes. */
-    void invalidateSPHAdvection() noexcept
-    {
-        neighborhood_.invalidate();
-        stepState_.timeInAdvectionStep_ = 0.0;
-    }
-    /** Rebuilds host neighbors only when motion has exhausted the search skin. */
-    void ensureSPHNeighborhood(cpu::mode, bool checkBoundary);
-    /** Rebuilds device grids only when motion has exhausted the search skin. */
-    void ensureSPHNeighborhood(gpu::mode, cudaStream_t stream, bool checkBoundary);
-    /** Updates boundary and source state and checks the acoustic-start neighborhood. */
-    void prepareFluidAcousticStep(Real start, cpu::mode);
-    void prepareFluidAcousticStep(Real start, gpu::mode, cudaStream_t stream);
-    void driftFluid(Real halfStep, cpu::mode);
-    void driftFluid(Real halfStep, gpu::mode, cudaStream_t stream);
     /** Advances one fluid acoustic step with DKD integration. */
     void advanceSPH(Real interval, cpu::mode);
     void advanceSPH(Real interval, gpu::mode, cudaStream_t stream);
@@ -265,11 +250,11 @@ private:
     void updateSPHTimeSteps(gpu::mode, cudaStream_t stream, bool startAdvection);
     /** Quantizes the acoustic step against the updated or remaining advection interval. */
     void updateSPHTimeSteps(const FluidStateStatistics& statistics, bool startAdvection);
-    /** Computes the shared advection search radius from fluid and boundary extrema. */
-    void updateSPHNeighborSearchRadius(const BoundaryMotionStatistics& boundaryStatistics);
+    /** Sets the advection search radius using predicted fluid and wall travel. */
+    void updateSPHNeighborSearchRadius(Real duration, Real boundaryTravel);
     Fluid fluid_;
     virtualParticleContainer virtualParticles_;             ///< Persistent owner-local LS virtual particles, ordered by owner.
-    FluidNeighborhood neighborhood_;                       ///< CPU lists, CUDA grids and search reference positions.
+    FluidNeighborhood fluidNeighborhood_;                  ///< CPU candidate lists and CUDA search grids.
     std::vector<SPHParticleVTUField> SPHParticleVTUFields_; ///< Optional SPH output fields.
     VirtualParticleMotion boundaryMotion_;
     FluidForceAndTorqueContainer hydraulicLoads_;                         ///< Held fluid force and torque for each LS owner.

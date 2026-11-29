@@ -23,7 +23,7 @@
 - Keep public device views with their particle or container type. Keep kernel-specific views in the owning `.cu` file.
 - Containers and solvers own device allocation, host/device copies, and solve-stage transitions.
 
-Contact detection exposes three final launch flows: sphere–sphere, sphere–LS, and LS–LS. LS–LS includes a separate area-weighted effective-mass stage. CUDA SPH normally builds its background grids at advection preparation. Exhausted displacement allowances, appended fluid particles, and changed wall quadrature can trigger earlier rebuilds.
+Contact detection exposes three final launch flows: sphere–sphere, sphere–LS, and LS–LS. LS–LS includes a separate area-weighted effective-mass stage. CUDA SPH builds its background grids at initialization and once at each advection start. Source emission and changed wall quadrature can restart advection.
 
 ## Extension Guide
 
@@ -54,10 +54,13 @@ Ordinary launchers enqueue work. A following kernel on the same stream observes 
 4. Scan sorted hashes to write `sortedParticleIndexBegin_` and `sortedParticleIndexEnd_`.
 5. During search, map `sortedIndex` back through `particleIndex_[sortedIndex]` before reading particle fields.
 
-The multilevel rigid grid reserves a final level for infinite-mass particles. SPH uses uniform fluid and virtual-particle grids; their interaction kernels query cells directly rather than materializing a device neighbor list.
+DEM and SPH share the device traversal in `spatialGridKernel.cuh`. The
+multilevel rigid grid looks up occupied cell hashes and reserves a final level
+for infinite-mass particles. The single-level fluid and virtual-particle grids
+index cell ranges directly and query them without a device neighbor list.
 
-Candidate counting and filling call the same non-inlined
-`spatialGridSearch::next()` device traversal. Their candidate sequence and
+DEM candidate counting and filling call the same non-inlined
+`spatialGridSearch::next(int&, int&)` overload. Their candidate sequence and
 termination must agree: prefix sums allocate exact owner ranges, and filling
 must initialize every slot in those ranges before narrow-phase sampling reads
 it. `FunDEM.LSContactSearch.GPU` verifies these invariants using a drum-wall
@@ -87,25 +90,22 @@ build grid -> count candidates -> prefix sum -> grow contact storage
 ```text
 each acoustic step:
     refresh moving boundaries and apply source constraints
-    -> [advection start: build grids -> classify surface and stage density -> commit density and pressure -> updateSPHViscousForce]
-    -> [other acoustic starts: check fluid displacement and include walls if the boundary moves]
-    -> density half step -> position half step -> check fluid displacement -> updateSPHPressureForce
-    -> velocity step -> apply constraints -> position half step -> check fluid displacement -> density half step
-    -> apply endpoint constraints -> collect hydraulic loads
+    -> [advection start: build grids -> classify free surface -> reinitialize density and pressure -> updateSPHViscousForce]
+    -> density half step -> position half step -> updateSPHPressureForce
+    -> velocity step -> apply constraints -> position half step -> density half step
+    -> apply endpoint constraints -> validate fluid state and update time steps -> collect hydraulic loads
 ```
 
-`FluidNeighborhood` owns both CUDA grids, the saved build positions, and
-reusable staging storage for one density per fluid particle. The combined
-advection traversal reads old neighbor densities for free-surface classification
-and stages new densities. A second kernel commits density and pressure for
-unconstrained particles. The first density half-step at an advection start uses the fresh grids
-directly. Each displacement check compares the relevant positions with their
-saved values. Invalid references, changed populations or displacement beyond
-half the search skin trigger a grid rebuild. A rebuild within an advection
-interval preserves density, viscous prior force and the current advection
-phase. During a rebuild, fluid and wall hash kernels mark nonfinite positions.
-The first sorted key detects such input before cell ranges are written.
-Fluid-state and boundary-kinematics reductions share the CPU diagnostic rules.
+`FluidNeighborhood` owns both CUDA grids. The free-surface kernel traverses
+the candidates using old densities. The next kernel traverses the same grids,
+recomputes the kernel sum from positions and wall volumes, and writes density
+and pressure directly for each unconstrained particle. This extra traversal
+replaces the per-particle density staging array. Stream ordering completes
+classification before density writes. Later acoustic stages query the same
+grids and use current separation for the physical support check. Grid creation detects
+nonfinite positions before writing cell ranges. The acoustic-endpoint fluid
+diagnostics and the advection-start reduction of maximum predicted wall
+travel use the same validity rules as CPU.
 [Shared SPH state](../../interaction/sphInteraction.h)
 
 `updateSPHViscousForce()` clears each wall sample's viscous force and launches
@@ -141,7 +141,7 @@ the same kinematics on the host and uploads the fields used by device SPH.
 A current-state observation copies the integrated fluid endpoint to the
 host after the solid clock reaches the same time. The GPU path transfers
 device LS state and interactions once per newly captured snapshot and reads
-the solid force and torque from the applied arrays. Hybrid
+the assembled force and torque from the LS particle fields. Hybrid
 downloads per-virtual-particle force, viscous prior force and effective volume
 for this view. The caller supplies known synchronization boundaries before
 the interval starts. The wall acceleration
@@ -150,10 +150,9 @@ is available, it reports zero.
 
 A derived application may append fluid before a new acoustic interval.
 Device storage preserves the integrated prefix and uploads the new tail.
-The solver refreshes its grids and invalidates the neighbor reference
-before the new particles enter an interaction stage. The device constraint
-and effective wall volume hooks use the solver stream. Reporting a
-quadrature change triggers advection preparation. [SPH stage coordination](../../solver/README.md#sph-stage-coordination)
+The new population restarts advection and builds the search before the next
+interaction stage. The device constraint and effective wall volume hooks
+use the solver stream. A quadrature change also restarts advection. [SPH stage coordination](../../solver/README.md#sph-stage-coordination)
 
 ### Bond moments and runtime refresh
 

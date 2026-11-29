@@ -801,10 +801,10 @@ simulation.setExecutionMode(executionMode::GPU);  // CPU, GPU, or Hybrid.
 | `GPU` | GPU | GPU | GPU |
 | `Hybrid` | GPU | CPU | GPU with host-side resultant transfer |
 
-One neighborhood cache owns the active backend's search structures and
-the positions used to check reuse. The CPU path builds compressed fluid
-and wall neighbor lists from uniform grids and uses OpenMP when enabled.
-The GPU path queries its two device grids directly. Hybrid uploads the
+One neighborhood cache owns the active backend's search structures. CPU
+builds compressed fluid and wall candidate lists from uniform grids and
+uses OpenMP when enabled. GPU and Hybrid query the two device grids directly.
+The solver builds the search at initialization and at each advection start. Hybrid uploads the
 LS reference positions used as torque origins, including those of fixed walls.
 The device reduces the fluid reaction by owner. The host receives one force
 and torque per owner at each acoustic update and holds those loads across the
@@ -1598,7 +1598,19 @@ The DEM time step is the minimum scheduling unit in `SPHDEM`:
 - The solver derives the viscous time scale from the shared fluid settings.
   Acoustic and advection limits also use the required particle-state extrema.
 
-If one DEM step is already larger than either SPH limit, initialization throws instead of silently violating the limit. The smoothing length must remain between one and two particle spacings, the configured sound speed must be at least ten times the configured velocity scale, and a level-set boundary grid must not be coarser than the SPH smoothing length. Background grids or compact neighbors normally rebuild once per SPH advection step. Actual fluid and wall displacement is checked against the search buffer; exhausting that buffer triggers an earlier search-only rebuild without resetting density or the advection phase. The physical kernel remains truncated at `2 * smoothingLength`.
+Initialization rejects a DEM step larger than either SPH limit. The
+smoothing length must remain between one and two particle spacings.
+Sound speed must be at least ten times the configured velocity scale.
+The level-set boundary grid spacing must be at most the SPH smoothing
+length.
+
+The solver builds one neighbor search per advection interval. The search
+radius is the physical support `2 * smoothingLength` plus an allowance
+predicted from fluid and wall motion over that interval. Eligible neighbors
+can be missed until the next build if actual relative motion exceeds the
+allowance. The acoustic endpoint still checks fluid state validity.
+Jet emission or a change in the opening mask starts a new advection
+interval.
 
 The time-step and interval getters report the current acoustic and advection
 proposals. The solver may shorten an accepted acoustic interval to a scheduled
@@ -1691,15 +1703,13 @@ Rigid-particle broad-phase cost depends on populated grid cells and candidate co
 
 Level-set resolution controls both memory and narrow-phase work. Refine the signed-distance grid and surface only as far as contact accuracy requires. Reuse one geometry descriptor for particles with the same shape; host LS particles intentionally retain contiguous geometry data for fast CPU access, while GPU kernels use the centralized geometry container.
 
-At the start of each advection interval, SPH builds the neighborhood after
-applying source and boundary updates. Free-surface classification and the
-density reset share one neighbor traversal, followed by density write-back.
-The first density half-step uses the fresh search. At later acoustic starts, the solver checks fluid displacement
-and includes wall displacement if the boundary can move. Both position half
-drifts check fluid displacement only. Excessive displacement triggers an early
-rebuild. A very small smoothing length increases particle count, while an
-unnecessarily large smoothing length increases neighbors per particle. Both can
-dominate runtime.
+SPH builds the neighborhood at advection start after updating the wall
+and source constraints. One pass classifies the free surface using old
+densities. A second pass traverses the same search and writes density and
+pressure directly for unconstrained particles. All acoustic stages in the
+interval reuse the search and evaluate current pair separations. The predictive skin increases the candidate set. An
+unnecessarily large smoothing length or search radius can increase the cost
+per particle.
 
 ### 15.4 Output and synchronization
 

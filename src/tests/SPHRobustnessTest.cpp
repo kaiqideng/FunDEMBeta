@@ -1,8 +1,11 @@
 #include "data/myLSObject.h"
 #include "execution/sphFunctions.h"
+#include "math/Indexing.h"
 #include "solver/SPHDEM.h"
 #include "interaction/sphInteraction.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -32,7 +35,7 @@ void testComputedDensityFailure()
     }
     FluidNeighborhood neighborhood;
     const FluidInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, math::Vec3::zero()};
-    neighborhood.buildHost(particles, boundaries, {-0.2, -0.2, -0.2}, {0.2, 0.2, 0.2}, 0.06, 0.08);
+    neighborhood.buildCandidateLists(particles, boundaries, {-0.2, -0.2, -0.2}, {0.2, 0.2, 0.2}, 0.06, 0.08);
     particles.host()[1].*SPHParticle::pressureField::member = std::numeric_limits<math::Real>::quiet_NaN();
     cpu::updateSPHDensity(neighborhood, particles, boundaries, parameters, 1.0e-5);
     require(!math::isFinite(particles.host()[0].densityRate()), "A computed invalid rate was replaced by old CPU state.");
@@ -52,12 +55,12 @@ void testComputedDensityFailure()
     require(particles.host()[0].densityRate() == 0.0, "Initialization did not clear the diagnostic latch.");
 }
 
-void testSearchSkin()
+void testBufferedCandidates()
 {
     SPHParticleContainer particles;
     virtualParticleContainer boundaries;
-    particles.host().push_back(SPHParticle{{0.0, 0.0, 0.0}});
-    particles.host().push_back(SPHParticle{{0.2, 0.0, 0.0}});
+    particles.host().emplace_back(math::Vec3{-0.005, 0.0, 0.0});
+    particles.host().emplace_back(math::Vec3{0.065, 0.0, 0.0});
     for (auto& particle : particles.host())
     {
         particle.setMass(1.0);
@@ -65,36 +68,58 @@ void testSearchSkin()
         particle.setPressure(1000.0);
     }
     FluidNeighborhood neighborhood;
-    neighborhood.buildHost(particles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
-    require(!neighborhood.needsRebuild(particles, boundaries, 0.02), "Unmoved particles should reuse neighbors.");
-    particles.host()[1].setPosition({0.191, 0.0, 0.0});
-    require(!neighborhood.needsRebuild(particles, boundaries, 0.02), "Displacement inside half the skin should reuse neighbors.");
-    particles.host()[1].setPosition({0.025, 0.0, 0.0});
-    require(neighborhood.needsRebuild(particles, boundaries, 0.02), "An approaching pair crossing cells did not expire the search skin.");
-    neighborhood.buildHost(particles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
     const FluidInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, math::Vec3::zero()};
+    neighborhood.buildCandidateLists(particles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
     cpu::updateSPHPressureForce(neighborhood, particles, boundaries, parameters);
-    require(math::norm(particles.host()[0].force()) > 0.0, "The approaching neighbor was not recovered by rebuilding.");
-    require(math::norm(particles.host()[0].force() + particles.host()[1].force()) < math::defaultTolerance, "Rebuilt fluid pair lost force symmetry.");
-    boundaries.host().emplace_back();
-    neighborhood.buildHost(particles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
-    boundaries.host()[0].setPosition({0.011, 0.0, 0.0});
-    require(neighborhood.needsRebuild(particles, boundaries, 0.02), "Moving boundary displacement must also expire the skin.");
-    require(!neighborhood.needsRebuild(particles, boundaries, 0.02, false), "A fluid-only scan must ignore boundary displacement.");
-    particles.host()[1].setPosition({0.036, 0.0, 0.0});
-    require(neighborhood.needsRebuild(particles, boundaries, 0.02, false), "A fluid-only scan must still check fluid displacement.");
-    particles.host()[1].setPosition({0.025, 0.0, 0.0});
+    require(particles.host()[0].force() == math::Vec3::zero() && particles.host()[1].force() == math::Vec3::zero(),
+            "Candidates outside the kernel support must contribute no force.");
 
-    boundaries.host().emplace_back();
-    require(neighborhood.needsRebuild(particles, boundaries, 0.02, false), "A fluid-only scan must detect a different boundary count.");
-    const SPHParticle lastParticle = particles.host().back();
-    particles.host().pop_back();
-    require(neighborhood.needsRebuild(particles, boundaries, 0.02, false), "A change in the population split must expire the references even if the total count stays the same.");
-    particles.host().push_back(lastParticle);
-    boundaries.host().pop_back();
+    particles.host()[0].setPosition({0.001, 0.0, 0.0});
+    particles.host()[1].setPosition({0.059, 0.0, 0.0});
+    cpu::updateSPHPressureForce(neighborhood, particles, boundaries, parameters);
+    require(math::norm(particles.host()[0].force()) > 0.0, "A buffered pair that enters the support must interact without rebuilding.");
+    require(math::norm(particles.host()[0].force() + particles.host()[1].force()) < math::defaultTolerance,
+            "A buffered fluid pair lost force symmetry.");
+}
 
-    neighborhood.invalidate();
-    require(neighborhood.needsRebuild(particles, boundaries, 0.02, false), "Restored observation must invalidate search references.");
+void testPeriodicCandidateOrder()
+{
+    SPHParticleContainer particles;
+    const math::Vec3 fluidPositions[]{
+        {0.125, 0.375, 0.125}, {0.125, 0.4, 0.125}, {0.875, 0.4, 0.125}, {-0.105, 0.42, 0.1}, {0.375, 0.425, 0.1},
+        {0.875, 0.15, 0.125}, {0.875, 0.875, 0.125}, {0.625, 0.425, 0.1}, {0.125, 0.375, 0.4}, {0.875, 0.375, 0.4}
+    };
+    for (const auto& position : fluidPositions)
+        particles.host().emplace_back(position);
+
+    virtualParticleContainer walls;
+    const math::Vec3 wallPositions[]{
+        {0.125, 0.375, 0.125}, {0.625, 0.375, 0.125}, {0.875, 0.4, 0.125},
+        {0.375, 0.4, 0.125}, {0.875, 0.875, 0.125}, {0.875, 0.375, 0.4}
+    };
+    for (const auto& position : wallPositions)
+    {
+        walls.host().emplace_back();
+        walls.host().back().setPosition(position);
+    }
+
+    const math::Vec3 minimum{};
+    const math::Vec3 maximum{1.0, 1.0, 1.0};
+    const math::periodicDomain domain{minimum, maximum, {true, false, false}};
+    constexpr math::Real cellSize = 0.26;
+    FluidNeighborhood neighborhood;
+    const auto checkRows = [&](math::Real radius, const auto& fluidOrder, const auto& wallOrder)
+    {
+        neighborhood.buildCandidateLists(particles, walls, minimum, maximum, cellSize, radius, domain);
+        const auto fluidRow = neighborhood.fluidNeighbors(0);
+        const auto wallRow = neighborhood.wallNeighbors(0);
+        require(std::equal(fluidRow.begin(), fluidRow.end(), fluidOrder.begin(), fluidOrder.end()), "The periodic fluid candidate row changed order or membership.");
+        require(std::equal(wallRow.begin(), wallRow.end(), wallOrder.begin(), wallOrder.end()), "The periodic wall candidate row changed order or membership.");
+    };
+
+    // The narrow query visits x cells 3, 0, 1, while the wide query visits each x cell once.
+    checkRows(0.15, std::array{5, 2, 3, 1, 4, 9, 8}, std::array{2, 0, 3, 5});
+    checkRows(1.2, std::array{5, 1, 4, 7, 2, 3, 6, 8, 9}, std::array{0, 3, 1, 2, 4, 5});
 }
 
 void testCheckedSPHGridCoordinates()
@@ -104,7 +129,7 @@ void testCheckedSPHGridCoordinates()
     particles.host().emplace_back(math::Vec3{1.0e10, 0.0, 0.0});
     particles.host().emplace_back(math::Vec3{1.0e10 + 0.01, 0.0, 0.0});
     FluidNeighborhood neighborhood;
-    neighborhood.buildHost(particles, walls, {-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}, 0.05, 0.06);
+    neighborhood.buildCandidateLists(particles, walls, {-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}, 0.05, 0.06);
     int count = 0;
     for (const int neighbor : neighborhood.fluidNeighbors(0))
     {
@@ -116,23 +141,23 @@ void testCheckedSPHGridCoordinates()
     bool rejected = false;
     try
     {
-        neighborhood.buildHost(particles, walls, {}, {3000000.0, 700.0, 2.0}, 1.0, 0.06);
+        neighborhood.buildCandidateLists(particles, walls, {}, {3000000.0, 700.0, 2.0}, 1.0, 0.06);
     }
     catch (const std::length_error&)
     {
         rejected = true;
     }
-    require(rejected && !neighborhood.valid(), "An oversized cell indexing domain was not safely rejected.");
+    require(rejected, "An oversized cell indexing domain was not safely rejected.");
 
     const auto rejectsNonFinitePosition = [&]
     {
         try
         {
-            neighborhood.buildHost(particles, walls, {-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}, 0.05, 0.06);
+            neighborhood.buildCandidateLists(particles, walls, {-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}, 0.05, 0.06);
         }
         catch (const std::runtime_error&)
         {
-            return !neighborhood.valid();
+            return true;
         }
         return false;
     };
@@ -146,9 +171,9 @@ void testCheckedSPHGridCoordinates()
     constexpr int cells = std::numeric_limits<int>::max();
     int begin = 0;
     int end = 0;
-    execution::SPHGridAxisRange(begin, end, math::Real(cells) - 1.0, 2.0, cells, true);
-    require(end - begin == 4 && execution::SPHGridCell(begin, cells, true) == cells - 3 &&
-            execution::SPHGridCell(end, cells, true) == 1, "A wide-coordinate periodic wrap lost or reordered visited cells.");
+    math::gridAxisRange(begin, end, math::Real(cells) - 1.0, 2.0, cells, true);
+    require(end - begin == 4 && math::gridCell(begin, cells, true) == cells - 3 &&
+            math::gridCell(end, cells, true) == 1, "A wide-coordinate periodic wrap lost or reordered visited cells.");
 }
 
 void testFailedAcousticStartDoesNotAdvanceOrExposeState()
@@ -347,7 +372,8 @@ int main()
     try
     {
         testComputedDensityFailure();
-        testSearchSkin();
+        testBufferedCandidates();
+        testPeriodicCandidateOrder();
         testCheckedSPHGridCoordinates();
         testFailedAcousticStartDoesNotAdvanceOrExposeState();
         testSPHDEMWithoutASeededFluid();

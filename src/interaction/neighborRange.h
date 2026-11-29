@@ -7,6 +7,8 @@
 #include "data/HostAoSDeviceSoA.h"
 #include "math/Constants.h"
 
+#include <vector>
+
 namespace fundem
 {
 
@@ -87,5 +89,31 @@ public:
 };
 
 using particleNeighborContainer = hostAoSDeviceSoA<particleNeighbor, particleNeighbor::DeviceLayout>;
+
+namespace cpu
+{
+/** Compressed rows of interaction or candidate-neighbor indices for each particle. */
+struct interactionAdjacency {
+    struct Range
+    {
+        const int* first_{nullptr};
+        const int* last_{nullptr};
+
+        const int* begin() const noexcept { return first_; }
+        const int* end() const noexcept { return last_; }
+    };
+
+    Range range(int particleIndex) const noexcept
+    {
+        if (interactionIndices_.empty())
+            return {};
+        const auto* first = interactionIndices_.data();
+        return {first + offsets_[particleIndex], first + offsets_[particleIndex + 1]};
+    }
+
+    std::vector<int> offsets_;            ///< Particle range offsets with one sentinel.
+    std::vector<int> interactionIndices_; ///< Flattened interaction or neighbor indices.
+};
+} // namespace cpu
 
 } // namespace fundem

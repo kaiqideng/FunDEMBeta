@@ -23,6 +23,12 @@ It visits cells in z/y/x order and original indices in increasing order within
 each cell, preserving the contact broad phase's traversal. Large sparse ranges
 scan occupied cells rather than allocating or iterating a dense empty domain.
 
+The bounded build reads indexed positions directly from the SPH fluid or
+virtual-particle container. It uses the configured domain bounds, clamps
+nonperiodic axes, and wraps periodic axes. A query that covers an entire
+period visits each cell once. Both build forms share the occupied-cell
+index and ordered candidate traversal.
+
 `findPointPairs(points, radius)` returns self pairs with `firstIndex_ <
 secondIndex_`. Its three-argument overload accepts separate first/second arrays
 and returns local indices into those arrays. Both use the inclusive exact test
@@ -68,13 +74,13 @@ Shared numerical formulas at the root of `execution/` operate on values and are 
 The CPU search caches pair rotations and relative positions for one search, then samples the slave SDF in local coordinates through the shared `sampleLevelSetContact` helper. This runtime CPU cache does not add device-layout state; the shared world-space contact-query wrapper used by CUDA is preserved.
 
 Persistent contact histories and SPH caches belong to `interaction/`.
-`FluidNeighborhood` owns both compressed host neighbor lists and the
-reference positions for the displacement check. CPU SPH stage functions
-apply shared formulas using these lists and the loop threshold from
-`parallelPolicy.h`. CPU and Hybrid assemble LS loads on the host. Their
-boundary coupling allocates motion sums for moving samples and maintains
-separate per-owner fields for the Contact/Bond load and the fluid reaction.
-The host external-load hook and finalizer run after those fields are combined.
+`FluidNeighborhood` stores the compressed host candidate lists built at
+advection start. CPU SPH stages reuse those lists, check current pair
+separations against physical support and use the loop threshold from
+`parallelPolicy.h`. CPU and Hybrid assemble LS loads on the host. Boundary
+coupling holds the fluid reaction per owner. After solid drift, the solver
+adds it to the particle's Contact and Bond loads and calls the external
+load hook.
 
 `addContactForceAndTorque(..., historyTimeStep, preserveHistory)` and
 `addBondForceAndTorque(..., preserveHistory)` default to ordinary history

@@ -12,8 +12,8 @@
 | `surfaceNodeMapping.h` | Map expanded surface nodes to geometry nodes and owning LS particles |
 | `interactionContainer.*` | Manage container lifecycle, capacity, copies, and prefix sums |
 | `contactSearch.*` | Construct sphere–sphere, sphere–LS, and LS–LS contacts on the CPU |
-| `sphInteraction.cpp` | Implement CPU WCSPH stages, compact neighbor lists, shared search references, and host boundary coupling |
-| `sphInteraction.h` | Share SPH diagnostics, search references, boundary motion, and per-owner loads |
+| `sphInteraction.cpp` | Implement CPU WCSPH stages, compact candidate lists, and host boundary coupling |
+| `sphInteraction.h` | Share SPH diagnostics, neighborhood storage, boundary motion, and per-owner loads |
 
 ## Key Rules
 
@@ -296,28 +296,32 @@ their field names and output schema do not change.
 
 ## SPH Neighborhoods and Coupling
 
-`SPHDEM` owns one `FluidNeighborhood`. Its CPU path builds temporary
-uniform grids and stores two compressed candidate lists. Each fluid
-particle has a row of fluid neighbors and a row of wall neighbors. CUDA keeps a fluid grid
+`SPHDEM` owns one `FluidNeighborhood`. On CPU, `buildCandidateLists` reuses
+one `cpu::pointGrid` to index the fluid and then the wall positions. Each
+fluid particle has a compressed row of fluid neighbors and a row of wall
+neighbors. The CPU rows share the compressed index storage used for Contact
+and Bond force assembly. CUDA keeps a fluid grid
 and a virtual-wall grid in the same neighborhood object and queries them
 directly. CPU fluid rows exclude the query particle. Both representations
 use the original particle indices. CPU interaction functions read the
 neighborhood when evaluating their stage.
 
-The neighborhood also owns the reference positions, validity flag and
-reusable density work buffer. At an advection start, one neighbor pass
-classifies the free surface using the old densities and stages updated
-densities for unconstrained particles. A separate pass writes the densities
-and pressures before viscosity and the first density half-step use the fresh
-search. Within the same advection interval, acoustic-start
-checks compare fluid displacement and include wall displacement when the
-boundary can move. Checks after the two DKD half drifts use fluid positions
-only. The displacement limit is half the search skin. Invalid references,
-changed populations or excessive displacement rebuild the active search and
-capture fresh references. A search-only rebuild preserves density, viscous
-prior force and the advection phase. Physical kernel support remains `2h`.
+At an advection start, the solver builds the search once using the predictive
+skin. One neighbor pass reads the old densities and updates the free-surface
+flags. The next pass uses current positions and wall volumes to compute the
+kernel sum. It writes density and pressure directly to unconstrained particles.
+Viscosity and later acoustic stages read the updated values and reuse the
+search. The physical support is `2h`. Jet emission or a change in active
+wall volume restarts advection.
 
-[`sphInteraction.h`](sphInteraction.h) defines backend-independent `FluidStateStatistics`, `BoundaryMotionStatistics` and `FluidInteractionParameters` in `fundem`. Reductions return fluid or boundary extrema. The solver validates the density bounds and nonfinite-state count immediately and retains maximum fluid speed and acceleration for time-step and search-buffer calculation. `FluidInteractionParameters` holds immutable values for one stage, constructed from current uniform properties, gravity and the optional periodic domain. Physical configuration remains in `SPHDEM` rather than being duplicated in cached stage parameters. Shared equations live in `execution/sphFunctions.h`.
+[`sphInteraction.h`](sphInteraction.h) defines `FluidStateStatistics` and
+`FluidInteractionParameters`. The solver validates fluid density and the
+nonfinite-state count and retains maximum fluid speed and acceleration for
+time-step and search-buffer calculations. The wall reduction takes the
+maximum of the travel estimates evaluated at individual virtual particles.
+A nonfinite prediction fails preparation. `FluidInteractionParameters`
+holds the uniform properties, gravity and optional periodic domain used
+for one stage. Shared equations live in `execution/sphFunctions.h`.
 
 With an enabled SPH periodic domain, CPU and CUDA neighbor stages use
 minimum-image separations for both fluid and virtual particles, including
@@ -371,7 +375,7 @@ retains the surviving virtual-particle order and remaps owner indices. CPU, GPU 
 Observations use the integrated fluid state at a synchronized acoustic
 endpoint. Observers read the assembled LS force and torque. `SPHDEM`
 temporarily presents current solid-boundary geometry and wall statistics
-derived from the completed solid interval. Search references, wall velocity
+derived from the completed solid interval. The built neighborhood, wall motion
 history and held reactions remain available for continued integration. The GPU snapshot includes one LS state transfer;
 follow-up host synchronization reuses that snapshot. In Hybrid, the device
 supplies per-virtual-particle force, viscous prior force and effective volume

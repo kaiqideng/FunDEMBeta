@@ -120,52 +120,6 @@ void testDenseDeviceGridBounds()
     require(fluidGrid.cellCount() == 1 && fluidGrid.deviceMemoryGB() == sentinelMemory, "An empty uniform grid must release its previous allocation.");
 }
 
-void testDeviceDisplacement()
-{
-    SPHParticleContainer particles;
-    virtualParticleContainer boundaries;
-    particles.setUseDevice(true);
-    boundaries.setUseDevice(true);
-    particles.host().emplace_back(Vec3::zero());
-    particles.host().emplace_back(Vec3{0.2, 0.0, 0.0});
-    boundaries.host().emplace_back(Vec3::zero(), Vec3::unitX(), 1.0, 0);
-    particles.copyHostToDeviceAsync();
-    boundaries.copyHostToDeviceAsync();
-    FluidNeighborhood reference;
-    reference.captureDevice(particles, boundaries, nullptr);
-    const auto expired = [&] { return reference.exceedsSkin(cuda::maximumSPHNeighborDisplacementSquared(particles, boundaries, reference.positions(), nullptr), 0.02); };
-    require(!expired(), "An unchanged device neighborhood must remain valid");
-    particles.host()[1].setPosition({0.191, 0.0, 0.0});
-    particles.copyHostFieldToDeviceAsync<pointMass::positionField>();
-    require(!expired(), "Device displacement below half the skin must not rebuild");
-    particles.host()[1].setPosition({0.025, 0.0, 0.0});
-    particles.copyHostFieldToDeviceAsync<pointMass::positionField>();
-    require(expired(), "Device cross-cell motion must expire the search skin");
-    reference.captureDevice(particles, boundaries, nullptr);
-    boundaries.host()[0].setPosition({0.011, 0.0, 0.0});
-    boundaries.copyHostFieldToDeviceAsync<pointMass::positionField>();
-    require(expired(), "Device moving-wall displacement must expire the search skin");
-    const auto fluidDisplacement = [&] {
-        return cuda::maximumSPHNeighborDisplacementSquared(particles, boundaries, reference.positions(), nullptr, false);
-    };
-    require(fluidDisplacement() == 0.0, "Skipping static walls must reduce only fluid displacement");
-    particles.host()[1].setPosition({0.05, 0.0, 0.0});
-    particles.copyHostFieldToDeviceAsync<pointMass::positionField>();
-    require(reference.exceedsSkin(fluidDisplacement(), 0.02), "Skipping static walls must still detect fluid motion");
-    particles.host()[1].setPosition({std::numeric_limits<Real>::quiet_NaN(), 0.0, 0.0});
-    particles.copyHostFieldToDeviceAsync<pointMass::positionField>();
-    require(!math::isFinite(fluidDisplacement()), "Skipping static walls must retain invalid fluid-position detection");
-    reference.invalidate();
-    require(expired(), "A restored output snapshot must invalidate device reference positions");
-
-    const SPHParticleContainer emptyFluid;
-    require(!math::isFinite(cuda::maximumSPHNeighborDisplacementSquared(emptyFluid, boundaries, reference.positions(), nullptr, false)),
-            "Skipping static walls must still validate the total reference layout");
-    reference.captureDevice(emptyFluid, boundaries, nullptr);
-    require(cuda::maximumSPHNeighborDisplacementSquared(emptyFluid, boundaries, reference.positions(), nullptr, false) == 0.0,
-            "A compatible reference with no fluid must yield zero checked displacement");
-}
-
 void testInvalidComputedDensityParity()
 {
     SPHParticleContainer cpuParticles;
@@ -193,7 +147,7 @@ void testInvalidComputedDensityParity()
     cuda::launchBuildSPHSpatialGrid(fluidGrid, deviceParticles);
     cuda::launchBuildVirtualParticleSpatialGrid(wallGrid, boundaries);
     FluidNeighborhood neighborhood;
-    neighborhood.buildHost(cpuParticles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
+    neighborhood.buildCandidateLists(cpuParticles, boundaries, {-0.3, -0.3, -0.3}, {0.3, 0.3, 0.3}, 0.06, 0.08);
     const FluidInteractionParameters parameters{0.03, 1.0, 1000.0, 1.0, 10.0, 0.001, Vec3::zero()};
     const auto update = [&]
     {
@@ -239,7 +193,7 @@ public:
     void crossCellsDuringAdvection()
     {
         auto& particles = mutableSPHParticles();
-        particles.host()[1].setPosition({0.025, 0.0, 0.0});
+        particles.host()[1].setPosition({0.054, 0.0, 0.0});
         for (auto& particle : particles.host())
         {
             particle.setDensity(1000.01);
@@ -265,12 +219,12 @@ void configure(displacedSolver& simulation)
     simulation.setSPHProperties(0.02, 0.03, 1000.0, 0.0);
     simulation.setSPHSoundSpeed(10.0);
     simulation.addSPHParticle(SPHParticle{Vec3::zero()});
-    simulation.addSPHParticle(SPHParticle{{0.2, 0.0, 0.0}});
+    simulation.addSPHParticle(SPHParticle{{0.061, 0.0, 0.0}});
     simulation.initialize();
     require(simulation.SPHAdvectionStepInterval() >= 3, "Cross-cell test must reuse the same advection interval");
 }
 
-void testActualCrossCellGuard(executionMode mode)
+void testReusedAdvectionGrid(executionMode mode)
 {
     displacedSolver cpu{executionMode::CPU};
     displacedSolver device{mode};
@@ -282,8 +236,9 @@ void testActualCrossCellGuard(executionMode mode)
         cpu.step(firstSteps - step);
         device.step(firstSteps - step);
     }
-    // The initial advection neighborhood excludes the distant pair. Move it
-    // into support without invalidating or starting another advection interval.
+    requireNear(cpu.SPHParticles().host()[0].force(), Vec3::zero(), "A pair outside the kernel support must exert no pressure force");
+    // Cross a cell boundary and enter the 0.06 m kernel support. The 0.007 m
+    // displacement stays within the search padding for this advection interval.
     cpu.crossCellsDuringAdvection();
     device.crossCellsDuringAdvection();
     const int nextSteps = cpu.SPHStepInterval();
@@ -295,13 +250,13 @@ void testActualCrossCellGuard(executionMode mode)
     device.observeCurrentState([](const solver&) {});
     const auto& cpuParticles = cpu.SPHParticles().host();
     const auto& deviceParticles = device.SPHParticles().host();
-    require(math::norm(cpuParticles[0].force() - cpuParticles[0].priorForce()) > 1.0e-6, "CPU actual-displacement guard must recover the approaching pressure pair");
-    require(math::norm(deviceParticles[0].force() - deviceParticles[0].priorForce()) > 1.0e-6, "GPU actual-displacement guard must recover the approaching pressure pair");
-    requireNear(deviceParticles[0].force(), cpuParticles[0].force(), "Pressure force after mid-advection grid rebuild must match CPU");
+    require(math::norm(cpuParticles[0].force() - cpuParticles[0].priorForce()) > 1.0e-9, "CPU must evaluate pressure using the pair's current positions");
+    require(math::norm(deviceParticles[0].force() - deviceParticles[0].priorForce()) > 1.0e-9, "The reused device grid must find the pair inside the current support");
+    requireNear(deviceParticles[0].force(), cpuParticles[0].force(), "Pressure from the reused grid must match CPU");
     requireNear(deviceParticles[0].velocity(), cpuParticles[0].velocity(), "Cross-cell CPU/device velocity must agree");
-    requireNear(deviceParticles[0].velocity() + deviceParticles[1].velocity(), Vec3::zero(), "Recovered device pair must preserve momentum symmetry");
-    requireNear(deviceParticles[0].priorForce(), {0.001, 0.0, 0.0}, "An early search rebuild must not refresh frozen prior forces");
-    requireNear(cpuParticles[0].priorForce(), {0.001, 0.0, 0.0}, "CPU search rebuild must not reset the advection split");
+    requireNear(deviceParticles[0].velocity() + deviceParticles[1].velocity(), Vec3::zero(), "The approaching device pair must preserve momentum symmetry");
+    requireNear(deviceParticles[0].priorForce(), {0.001, 0.0, 0.0}, "Device prior forces must remain constant inside the advection interval");
+    requireNear(cpuParticles[0].priorForce(), {0.001, 0.0, 0.0}, "CPU prior forces must remain constant inside the advection interval");
 }
 } // namespace
 
@@ -310,10 +265,9 @@ int main()
     try
     {
         testDenseDeviceGridBounds();
-        testDeviceDisplacement();
         testInvalidComputedDensityParity();
-        testActualCrossCellGuard(executionMode::GPU);
-        testActualCrossCellGuard(executionMode::Hybrid);
+        testReusedAdvectionGrid(executionMode::GPU);
+        testReusedAdvectionGrid(executionMode::Hybrid);
     }
     catch (const std::exception& error)
     {
