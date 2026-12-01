@@ -1,0 +1,134 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the CUDA backend and runs the `ctest -L cuda` set (the seven CUDA unit tests
+# and the five GPU bond smoke cases) on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). The simulator is functional
+# only, with no timing model, so it complements runs on real GPUs and does not
+# replace them.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "cmake/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-tests:
+    name: ctest -L cuda (CUDA 13.0 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      # 90-virtual embeds PTX only, which the simulator runs, and the simulator
+      # needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DFUNDEM_ENABLE_CUDA=ON \
+            -DFUNDEM_BUILD_TUTORIALS=OFF \
+            -DFUNDEM_BUILD_EXAMPLES=OFF \
+            -DFUNDEM_BUILD_VALIDATIONS=OFF \
+            -DFUNDEM_INSTALL=OFF \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DFUNDEM_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: |
+          cmake --build build -j3 --target \
+            fundem_math_test fundem_contact_material_test fundem_ls_contact_search_test \
+            fundem_thrust_temporary_storage_test fundem_host_device_test \
+            fundem_sph_state_test fundem_sph_robustness_gpu_test bondFractureTests
+
+      # CTest first, then each test program on its own with the simulator's
+      # per-launch counters, so the job can check that the kernels really ran.
+      # The expected launch counts come from a passing run.
+      - name: Test
+        run: |
+          set +e
+          vgpu run --gpu nvidia/h100 ctest --test-dir build -L cuda --output-on-failure > ctest.out 2> ctest.err
+          rc=$?
+          set -e
+          cat ctest.out; tail -n 20 ctest.err
+          [ $rc -eq 0 ] || { echo "::error::ctest -L cuda exited with $rc"; exit 1; }
+          grep -q '^100% tests passed, 0 tests failed out of 12$' ctest.out
+
+          mkdir -p logs
+          fail=
+          # check NAME LAUNCHES "KERNELS" "STDOUT|MARKERS" -- COMMAND...
+          check() {
+            name=$1 launches=$2 kernels=$3 markers=$4; shift 5
+            set +e
+            timeout -s KILL 1200 vgpu run --gpu nvidia/h100 --counters "$@" > "logs/$name.out" 2> "logs/$name.err"
+            rc=$?
+            set -e
+            n=$(grep -c '^\[vgpu\]\[counters\] ' "logs/$name.err" || true)
+            echo "$name: exit $rc, $n kernel launches"
+            bad=
+            [ $rc -eq 0 ] || bad="exit $rc"
+            grep -q 'virtual GPU platform initialized: 1 x nvidia/h100' "logs/$name.err" || bad="$bad, no simulated H100"
+            if grep -v '^\[vgpu\]\[counters\] ' "logs/$name.err" | cat - "logs/$name.out" \
+                | grep -qE 'VirtualGPU error|no CUDA-capable|requirement failed|[Ss]kipp'; then
+              bad="$bad, error or skip message"
+            fi
+            [ "$n" = "$launches" ] || bad="$bad, expected $launches launches"
+            for k in $kernels; do
+              grep -qE "^\[vgpu\]\[counters\] _Z[A-Za-z0-9_]*${k}" "logs/$name.err" || bad="$bad, no $k launch"
+            done
+            IFS='|' read -ra ms <<< "$markers"
+            for m in "${ms[@]}"; do
+              grep -qF -- "$m" "logs/$name.out" || bad="$bad, missing '$m'"
+            done
+            if [ -n "$bad" ]; then
+              echo "::error::$name: ${bad#, }"
+              tail -n 30 "logs/$name.out"; grep -v '^\[vgpu\]\[counters\] \|^    ' "logs/$name.err" | tail -n 30
+              fail=1
+            fi
+          }
+          t=build/src/tests
+          check math 1 evaluateKernel "" -- $t/fundem_math_test
+          check host_device 4 advance "" -- $t/fundem_host_device_test
+          check thrust_storage 8 DeviceScanKernel \
+            "STREAM_ORDERED_TEMPORARY_STORAGE_CHECKS_PASSED|THRUST_TEMPORARY_STORAGE_CHECKS_PASSED" \
+            -- $t/fundem_thrust_temporary_storage_test
+          check contact_material 31 contactForceKernel "PASS CPU/CUDA two-switch pair laws" -- $t/fundem_contact_material_test
+          check sph_robustness 81 "calculateParticleHashKernel updateSPHPressureForceKernel integrateSPHPositionKernel" "" \
+            -- $t/fundem_sph_robustness_gpu_test
+          check sph_state 13017 "computeSPHDensityRateKernel integrateSPHDensityKernel updateSPHPressureForceKernel" "" \
+            -- $t/fundem_sph_state_test
+          check ls_contact_search 83723 \
+            "countLevelSetContactsKernel writeLevelSetContactsKernel contactForceKernel positionAndOrientationIntegrationKernel" \
+            "LS_DRUM_CANDIDATE_PREFIX_CHECKS_PASSED particles=721 candidates=720|LS_DYNAMIC_SEARCH_PASSED mode=0 steps=2048 contact_observations=205|LS_DYNAMIC_SEARCH_PASSED mode=1 steps=2048 contact_observations=205|LS_DYNAMIC_SEARCH_PASSED mode=2 steps=2048 contact_observations=205" \
+            -- $t/fundem_ls_contact_search_test
+          for c in tension shear bending torsion bending_zero_torque; do
+            check "bond_$c" 2001 bondForceKernel "GPU COMPLETED" \
+              -- "$t/BondFracture/bond_fracture_$c" --gpu --smoke --output "$PWD/logs/bond_$c"
+          done
+          [ -z "$fail" ]
