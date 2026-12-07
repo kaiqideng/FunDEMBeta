@@ -19,9 +19,9 @@
 
 ### Contact Conventions
 
-- Sphere–sphere: order master/slave by mass rules; if only one particle has infinite mass, it is always the slave.
+- For sphere–sphere contacts, a mobile sphere owns a fixed partner. For two mobile spheres, the smaller radius owns the pair and equal radii use the lower original particle index. This ordering keeps sliding, rolling and torsional history with the same pair across grid reconfiguration and execution modes.
 - Sphere–LS: the `LSParticle` is always the slave, and the complete spherical model includes sliding, rolling, and torsional torque.
-- LS–LS: use one-way surface-node sampling. The smaller or finite-mass side becomes the master, and its surface nodes query the slave signed-distance field. Nodal area weights effective mass and force.
+- LS–LS uses one-way surface-node sampling. A mobile particle owns a fixed partner. For two mobile particles, the smaller nominal bounding radius supplies the nodes, with the lower index breaking ties. The grid and candidate tests use the conservative search radius from the geometry descriptor. Nodal area weights effective mass and force.
 - Particle-container types select the contact family before type erasure; materials carry no geometry marker.
 - All contact stiffness, friction and explicit damping come from one symmetric material-pair record. Its two switches select all four ordinary stiffnesses or all four dashpots. With the linear group off, sphere-sphere and sphere-LS use Hertz-Mindlin and set both length-scaled rotational stiffnesses equal to the default sliding stiffness, as a prescribed FunDEM extension. Only restitution-based default damping combines material restitution values.
 - LS-LS requires explicitly configured nonnegative per-area normal/sliding stiffness, independent of the ordinary linear-stiffness switch. When the damping group is on, nodal normal/sliding dashpots receive their share of the pair coefficient, weighted by active nodal area. No separate rolling/torsional spring or dashpot is added to LS-LS nodal contacts.

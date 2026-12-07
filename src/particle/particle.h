@@ -30,6 +30,8 @@ public:
     particle(const Vec3& position, const Quaternion& orientation, const Vec3& velocity, const Vec3& angularVelocity) : rigidBody(position, orientation, velocity, angularVelocity) {}
 
     Real radius() const noexcept { return radius_; }
+    /** Sphere extent used by the grid when querying this particle. */
+    Real searchBoundingRadius() const noexcept { return radius_; }
     int materialIndex() const noexcept { return materialIndex_; }
     /** Tests whether the stored stable material index belongs to @p container. */
     bool materialBelongsTo(const materialContainer& container) const noexcept { return materialContainer_ == &container; }

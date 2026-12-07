@@ -71,7 +71,7 @@ private:
             return false;
         }
         currentLevel_ = nextLevel_++;
-        setCellRange(position_, queryRadius_ + 0.5 * spatialGrid_.levels_[currentLevel_].maximumDiameter_);
+        setCellRange(position_, queryRadius_ + spatialGrid_.levels_[currentLevel_].maximumSearchRadius_);
         return true;
     }
 

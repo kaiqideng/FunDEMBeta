@@ -1,5 +1,6 @@
 #include "data/myLSObject.h"
 #include "geometry/LSGeometry.h"
+#include "particle/LSParticle.h"
 
 #include <algorithm>
 #include <cmath>
@@ -635,6 +636,35 @@ void testContainerAppendValidation()
     requireCopied(container, 1, accepted);
 }
 
+void testPreparedSearchRadii()
+{
+    LSGeometryContainer container;
+    LSParticle particle;
+    const auto addShape = [&](Real distance, Real nodeExtent, Real storedRadius)
+    {
+        const auto shape = levelset::LSInfo::fromPreparedData(Vec3::zero(), 1.0, {2, 2, 2}, std::vector<Real>(8, distance),
+                                                              {{nodeExtent, 0, 0}, {0, nodeExtent, 0}, {0, 0, nodeExtent}}, {{0, 1, 2}},
+                                                              storedRadius, 0.0, Mat3::zero());
+        const int index = container.add(*shape);
+        particle.setGeometry(container, index);
+        requireNear(particle.boundingRadius(), storedRadius, "The supplied physical radius changed.", 0.0);
+        requireNear(particle.searchBoundingRadius(), container.hostDescriptors().at(index).searchBoundingRadius_,
+                    "Binding failed to refresh the host search radius.", 0.0);
+        return particle.searchBoundingRadius();
+    };
+
+    // A sphere of radius .25 can reach the positive field up to the farthest grid corner.
+    const Real fieldRadius = std::sqrt(3.0) - .25;
+    const Real positive = addShape(.25, .1, .1);
+    require(positive >= fieldRadius, "Sphere queries can reach beyond the prepared surface nodes.");
+    requireNear(positive, fieldRadius, "Unnecessary padding on a positive distance field.");
+    const Real negative = addShape(-4.0, .1, .1);
+    require(negative >= std::sqrt(3.0), "The negative field must cover the grid boundary.");
+    requireNear(negative, std::sqrt(3.0), "The grid extent bounds negative samples.");
+    requireNear(addShape(10.0, 3.0, .1), 3.0, "A prepared node extends beyond its supplied radius.");
+    requireNear(addShape(10.0, .1, 5.0), 5.0, "Prepared conservative metadata must be respected.");
+}
+
 void testPreparedGeometryBounds()
 {
     auto corrected = translatedBox({4.0, -3.0, 2.0});
@@ -656,6 +686,7 @@ int main()
         testPlaneSamplingBounds();
         testUnavailableMeshBounds();
         testPreparedGeometryBounds();
+        testPreparedSearchRadii();
         testGridSizeEstimation();
         testContainerAppendValidation();
         std::cout << "LS geometry ownership and lifecycle tests passed.\n";

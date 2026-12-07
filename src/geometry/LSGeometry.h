@@ -9,6 +9,8 @@
 #include "math/Matrix3.h"
 #include "math/Vector3.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -35,6 +37,8 @@ public:
     Real volume_{0.0};                            ///< Integrated solid volume; zero for fixed geometry.
     Mat3 unitDensityInertiaTensor_{Mat3::zero()}; ///< Centroidal inertia tensor at unit density.
 
+    Real searchBoundingRadius_{0.0};              ///< Conservative radius for distance-field and surface-node searches.
+
     /** Read-only structure-of-arrays view passed to device algorithms. */
     struct const_device_type {
         const Vec3* gridNodeOrigin_{nullptr};           ///< First local grid-node positions.
@@ -46,6 +50,7 @@ public:
         const Real* boundingRadius_{nullptr};           ///< Local bounding radii.
         const Real* volume_{nullptr};                   ///< Integrated geometry volumes.
         const Mat3* unitDensityInertiaTensor_{nullptr}; ///< Unit-density inertia tensors.
+        const Real* searchBoundingRadius_{nullptr};     ///< Conservative search radii.
     };
 
     struct gridNodeOriginField {
@@ -76,6 +81,10 @@ public:
         inline static constexpr auto member = &LSGeometryDescriptor::unitDensityInertiaTensor_;
     };
 
+    struct searchBoundingRadiusField {
+        inline static constexpr auto member = &LSGeometryDescriptor::searchBoundingRadius_;
+    };
+
     using DeviceLayout = deviceLayout<gridNodeOriginField,
                                       gridNodeInverseSpacingField,
                                       gridNodeSizeField,
@@ -84,7 +93,8 @@ public:
                                       surfaceTriangleOffsetField,
                                       boundingRadiusField,
                                       volumeField,
-                                      unitDensityInertiaTensorField>;
+                                      unitDensityInertiaTensorField,
+                                      searchBoundingRadiusField>;
 };
 
 /** One entry per signed-distance grid node. */
@@ -182,6 +192,38 @@ inline std::size_t checkedAppendCount(std::size_t current, std::size_t additiona
         throw std::length_error("Combined level-set storage exceeds the supported index range.");
     return current + additional;
 }
+/** Bounds the interpolated signed-distance field in the geometry's final local frame. */
+inline math::Real fieldSearchRadius(const levelset::LSInfo& geometry)
+{
+    using math::Real;
+    const auto& samples = geometry.gridNodeSFD();
+    const auto& size = geometry.gridNodeSize3D();
+    const auto& origin = geometry.gridNodeOrigin();
+    const Real spacing = geometry.gridNodeSpacing();
+    Real gridRadius = 0.0;
+    Real maximumRadiusMinusDistance = std::numeric_limits<Real>::lowest();
+    std::size_t index = 0;
+    for (int z = 0; z < size.z; ++z)
+    {
+        for (int y = 0; y < size.y; ++y)
+        {
+            for (int x = 0; x < size.x; ++x)
+            {
+                const Real signedDistance = samples[index++];
+                if (!math::isFinite(signedDistance))
+                    throw std::invalid_argument("Level-set signed distances must be finite.");
+                const math::Vec3 position{origin.x + x * spacing, origin.y + y * spacing, origin.z + z * spacing};
+                const Real radius = math::norm(position);
+                gridRadius = std::max(gridRadius, radius);
+                maximumRadiusMinusDistance = std::max(maximumRadiusMinusDistance, radius - signedDistance);
+            }
+        }
+    }
+    // Position and distance share the trilinear weights: |p| - d(p) <= max_i(|p_i| - d_i).
+    // The farthest grid node also bounds every point in the interpolation domain. Use the grid
+    // scale for the rounding allowance because the difference of radius and distance can be small.
+    return std::min(gridRadius, maximumRadiusMinusDistance) + 16 * std::numeric_limits<Real>::epsilon() * gridRadius;
+}
 } // namespace geometry_detail
 
 /**
@@ -246,25 +288,23 @@ public:
         const auto surfaceStorageCount = geometry_detail::checkedAppendCount(surfaceNodeHost.size(), surfaceNodePositions.size());
         const auto triangleStorageCount = geometry_detail::checkedAppendCount(surfaceTriangleHost.size(), connectivities.size());
 
-        for (Real signedDistance : gridNodeSignedDistance)
-        {
-            if (!math::isFinite(signedDistance))
-            {
-                throw std::invalid_argument("Level-set signed distances must be finite.");
-            }
-        }
+        const Real fieldRadius = geometry_detail::fieldSearchRadius(value);
 
         if (surfaceNodePositions.empty())
         {
             throw std::invalid_argument("Invalid level-set surface storage size.");
         }
+        Real surfaceRadius = value.boundingRadius();
         for (const Vec3& position : surfaceNodePositions)
         {
             if (!math::isFinite(position))
             {
                 throw std::invalid_argument("Level-set surface node positions must be finite.");
             }
+            surfaceRadius = std::max(surfaceRadius, math::norm(position));
         }
+        const Real searchRadius = std::nextafter(std::max(fieldRadius, surfaceRadius + 16 * std::numeric_limits<Real>::epsilon() * surfaceRadius),
+                                                 std::numeric_limits<Real>::infinity());
 
         const int surfaceNodeCount = static_cast<int>(surfaceNodePositions.size());
         for (const int3& connectivity : connectivities)
@@ -352,7 +392,8 @@ public:
                                   surfaceTriangleOffset,
                                   boundingRadius,
                                   volume,
-                                  unitDensityInertiaTensor});
+                                  unitDensityInertiaTensor,
+                                  searchRadius});
 
         return geometryIndex;
     }
@@ -367,7 +408,8 @@ public:
                 descriptors_.device<LSGeometryDescriptor::surfaceTriangleOffsetField>(),
                 descriptors_.device<LSGeometryDescriptor::boundingRadiusField>(),
                 descriptors_.device<LSGeometryDescriptor::volumeField>(),
-                descriptors_.device<LSGeometryDescriptor::unitDensityInertiaTensorField>()};
+                descriptors_.device<LSGeometryDescriptor::unitDensityInertiaTensorField>(),
+                descriptors_.device<LSGeometryDescriptor::searchBoundingRadiusField>()};
     }
 
     LSGridNode::const_device_type gridNodes() const noexcept { return {gridNodes_.device<LSGridNode::signedDistanceField>()}; }

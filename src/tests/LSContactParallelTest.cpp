@@ -1,5 +1,6 @@
 #include "data/myLSObject.h"
 #include "ContactSamplingCases.h"
+#include "LSContactBoundsCases.h"
 #include "execution/contactDetection.h"
 #include "execution/cpu/particleFunctions.h"
 #include "interaction/contactSearch.h"
@@ -172,10 +173,6 @@ contactContainer referenceContacts(const LSParticleContainer& particles, const s
         {
             const auto& node = master.surfaceNodes()[nodeIndex];
             const Vec3 position = master.position() + math::rotateUnit(master.orientation(), node.position_);
-            if (math::distanceSquared(position, slave.position()) > slave.boundingRadius() * slave.boundingRadius())
-            {
-                continue;
-            }
             Real overlap = 0.0;
             Vec3 normal;
             if (!execution::detectLevelSetContact(overlap, normal, slave.gridNodes().data(), position, slave.position(), slave.orientation(), slave.gridNodeOrigin(),
@@ -390,6 +387,27 @@ void exercise(Fixture& fixture, const std::string& name)
     std::cout << name << ": " << serialSearch.candidatePairCount() << " candidate pairs, " << serial.hostSize() << " contacts passed.\n";
 }
 
+void checkSearchBounds()
+{
+    materialContainer materials;
+    materials.host().push_back(material{1.e9, .25, .1, 1.0});
+    LSGeometryContainer geometries;
+    LSParticleContainer capsules, boxes;
+    particleContainer spheres;
+    test::addCapsuleTipPair(materials, geometries, capsules, spheres);
+    test::addTouchingBoxes(materials, geometries, boxes);
+    for (bool direct : {false, true})
+    {
+        contactSearch search;
+        search.setDirectSearch(direct);
+        contactContainer mixed, nodal;
+        search.findContacts(mixed, spheres, capsules);
+        test::checkCapsuleTipContacts(mixed);
+        search.findContacts(nodal, boxes);
+        test::checkTouchingBoxContacts(nodal, boxes.host().front());
+    }
+}
+
 void configureFewPairs(Fixture& fixture)
 {
     fixture.wall(); // Deliberately insert the wall first to test pair reordering.
@@ -427,6 +445,7 @@ int main(int argc, char** argv)
         require(fundem::test::contactSamplingDomainCases() == 0, "LS sampler boundary/domain regression failed.");
         std::cout << "LS_SAMPLER_DOMAIN_CHECKS_PASSED host\n";
         setThreads(1);
+        checkSearchBounds();
         Fixture fewPairs;
         configureFewPairs(fewPairs);
         exercise(fewPairs, "level-5 few pairs");

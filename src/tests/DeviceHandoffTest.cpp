@@ -347,17 +347,80 @@ void checkControlsAndInvalidation(executionMode mode)
               << " nonzero_sphere_and_ls_springs=1 broken_bond_retained=1 contact_history_values=" << History{simulation}.values.size()
               << " geometry_uploads=" << simulation.deviceTransfers().geometryUploads << '\n';
 }
+void checkSphereOwnerAcrossGridChanges(executionMode mode)
+{
+    SphereDEM simulation(mode);
+    const auto directory = std::filesystem::temp_directory_path() / ("fundem-sphere-owner-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    simulation.setOutputDirectory(directory.string());
+    simulation.setVTUOutputEnabled(false);
+    simulation.setOutputStepInterval(100000);
+    simulation.setGravity(Vec3::zero());
+    simulation.setTimeStep(1.e-9);
+    simulation.setBoundary({-3, -3, -3}, {15, 3, 3});
+    simulation.addMaterial(material{1.e9, .25, .8, 1000});
+    simulation.setMaterialPair(Fixture::pair());
+
+    const auto addSphere = [&](Real radius, Real x)
+    {
+        particle sphere;
+        sphere.setRadius(radius);
+        sphere.setMaterial(simulation.materials(), 0);
+        sphere.setPosition({x, 0, 0});
+        simulation.addSphere(sphere);
+    };
+    addSphere(1.5, 0);
+    addSphere(.5, 1.8);
+
+    // Legacy checkpoints could put the larger sphere first when both spheres occupied the same level.
+    contact previous;
+    require(previous.setMasterSlaveParticle(simulation.spheres(), 0, 1), "Could not create a legacy sphere Contact.");
+    previous.setNormal({-1, 0, 0});
+    previous.setSlidingSpringDeformation({0, .001, 0});
+    previous.setRollingSpringDeformation({0, 0, .002});
+    previous.setTorsionalSpringDeformation({.003, 0, 0});
+    simulation.restoreInitialContacts({previous}, execution::contactType::sphereSphere);
+
+    const auto checkHistory = [&]
+    {
+        simulation.observeCurrentState([&](const solver&)
+        {
+            const auto& contacts = simulation.sphereInteractions().contacts().host();
+            require(contacts.size() == 1, "Sphere reconfiguration changed the active Contact count.");
+            const auto& c = contacts.front();
+            require(c.masterParticleIndex() == 1 && c.slaveParticleIndex() == 0 && c.normal().x > .999,
+                    "The smaller mobile sphere must own the pair on both sides of a grid-level change.");
+            require(math::norm(c.slidingSpringDeformation() - Vec3{0, -.001, 0}) < 1.e-9 &&
+                    math::norm(c.rollingSpringDeformation() - Vec3{0, 0, .002}) < 1.e-9 &&
+                    math::norm(c.torsionalSpringDeformation() - Vec3{-.003, 0, 0}) < 1.e-9,
+                    "Stored spring histories lost their magnitude or direction.");
+        });
+    };
+    simulation.solve(1);
+    checkHistory();
+    simulation.prepareRuntimeMutation();
+    addSphere(.25, 10); // A distant third sphere moves the original pair into separate grid levels.
+    simulation.solve(1);
+    checkHistory();
+    simulation.removeSpheres({2});
+    simulation.solve(1);
+    checkHistory();
+    std::filesystem::remove_all(directory);
+}
+
 } // namespace
 
 int main()
 {
     try
     {
+        checkSphereOwnerAcrossGridChanges(executionMode::CPU);
         checkSplitContinuation(executionMode::CPU);
         checkControlsAndInvalidation(executionMode::CPU);
 #if defined(FUNDEM_HAS_CUDA) && FUNDEM_HAS_CUDA
+        checkSphereOwnerAcrossGridChanges(executionMode::GPU);
         checkSplitContinuation(executionMode::GPU);
         checkControlsAndInvalidation(executionMode::GPU);
+        checkSphereOwnerAcrossGridChanges(executionMode::Hybrid);
         checkSplitContinuation(executionMode::Hybrid);
         checkControlsAndInvalidation(executionMode::Hybrid);
 #endif

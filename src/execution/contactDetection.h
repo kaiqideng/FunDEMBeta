@@ -8,12 +8,22 @@
 #include "math/Quaternion.h"
 #include "data/CudaTypes.h"
 
+#include <limits>
+
 namespace fundem::execution
 {
 
 using math::Quaternion;
 using math::Real;
 using math::Vec3;
+
+/** A mobile sphere owns a fixed partner. Mobile pairs use increasing radius, then original particle index. */
+FUNDEM_MATH_HD inline bool ownsSpherePair(int candidateIndex, Real candidateRadius, Real candidateInverseMass,
+                                         int otherIndex, Real otherRadius, Real otherInverseMass) noexcept
+{
+    return candidateInverseMass != 0.0 &&
+           (otherInverseMass == 0.0 || candidateRadius < otherRadius || (candidateRadius == otherRadius && candidateIndex < otherIndex));
+}
 
 /** Returns the pair effective mass from two inverse masses. */
 FUNDEM_MATH_HD inline Real effectiveMass(Real firstInverseMass, Real secondInverseMass) noexcept
@@ -35,11 +45,14 @@ FUNDEM_MATH_HD inline Real sphereContactArea(Real contactEffectiveRadius, Real o
     return contactEffectiveRadius > 0.0 && overlap > 0.0 ? math::pi * contactEffectiveRadius * overlap : 0.0;
 }
 
-/** Tests two bounding spheres without computing contact geometry. */
+// Allow for roundoff in the center difference, dot product and squared radius sum at tangency.
+inline constexpr Real squaredRadiusRoundoff = 8 * std::numeric_limits<Real>::epsilon();
+
+/** Tests two bounding spheres conservatively without computing contact geometry. */
 FUNDEM_MATH_HD inline bool boundingSpheresOverlap(const Vec3& firstPosition, Real firstRadius, const Vec3& secondPosition, Real secondRadius) noexcept
 {
     const Real radiusSum = firstRadius + secondRadius;
-    return math::distanceSquared(firstPosition, secondPosition) <= radiusSum * radiusSum;
+    return math::distanceSquared(firstPosition, secondPosition) <= (radiusSum * radiusSum) * (1.0 + squaredRadiusRoundoff);
 }
 
 /** Computes the clamped 3-by-3-by-3 cell range surrounding a grid position. */

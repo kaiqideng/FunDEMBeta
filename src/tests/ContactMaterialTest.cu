@@ -96,7 +96,7 @@ void compareContacts(const contact& actual, const contact& expected)
 }
 
 template <class MasterStorage, class SlaveStorage>
-std::vector<contact> evaluate(MasterStorage& masters, SlaveStorage& slaves, materialContainer& materials, materialPairContainer& pairs, const std::vector<contact>& initial)
+std::vector<contact> evaluate(MasterStorage& masters, SlaveStorage& slaves, materialContainer& materials, materialPairContainer& pairs, const std::vector<contact>& initial, Real step = timeStep)
 {
     bool sameContainer = false;
     if constexpr (std::is_same_v<MasterStorage, SlaveStorage>)
@@ -112,7 +112,7 @@ std::vector<contact> evaluate(MasterStorage& masters, SlaveStorage& slaves, mate
     std::vector<Vec3> slaveForces(slaves.hostSize(), Vec3::zero()), slaveTorques(slaves.hostSize(), Vec3::zero());
     for (auto& value : cpuContacts.host())
     {
-        FUNDEM_TEST_REQUIRE(value.calculateForce(timeStep, pairs, type));
+        FUNDEM_TEST_REQUIRE(value.calculateForce(step, pairs, type));
         const int master = value.masterParticleIndex(), slave = value.slaveParticleIndex();
         masterForces[master] += value.force();
         masterTorques[master] += math::cross(value.point() - masters.host()[master].position(), value.force()) + value.torque();
@@ -131,12 +131,12 @@ std::vector<contact> evaluate(MasterStorage& masters, SlaveStorage& slaves, mate
     if constexpr (std::is_same_v<MasterStorage, SlaveStorage>)
     {
         if (sameContainer)
-            cuda::launchContactForce(gpuContacts, masters, materials, pairs, timeStep, stream);
+            cuda::launchContactForce(gpuContacts, masters, materials, pairs, step, stream);
         else
-            cuda::launchContactForce(gpuContacts, masters, slaves, materials, pairs, timeStep, stream);
+            cuda::launchContactForce(gpuContacts, masters, slaves, materials, pairs, step, stream);
     }
     else
-        cuda::launchContactForce(gpuContacts, masters, slaves, materials, pairs, timeStep, stream);
+        cuda::launchContactForce(gpuContacts, masters, slaves, materials, pairs, step, stream);
     gpuContacts.copyDeviceToHostAsync(stream);
     masters.copyDeviceToHostAsync(stream);
     if (!sameContainer)
@@ -265,6 +265,129 @@ template <class Slave> void testSpherePair(pairMode mode, bool infiniteMass = fa
         FUNDEM_TEST_REQUIRE(math::dot(results[0].force(), initial.normal()) < 0.0 && results[0].normalForceMagnitude() > 0.0);
 }
 
+template <class Master, class Slave> void testRotatingContactHistory()
+{
+    materialContainer materials;
+    fillMaterials(materials);
+    materialPairContainer pairs(2);
+    auto& pair = pairs.at(0, 1);
+    pair.setLinearStiffness(100.0, 10.0, 20.0, 0.0);
+    pair.setLevelSetStiffness(100.0, 10.0);
+    pair.setFrictionCoefficients(10.0, 10.0, 0.0);
+    hostAoSDeviceSoA<Master, typename Master::DeviceLayout> masters;
+    hostAoSDeviceSoA<Slave, typename Slave::DeviceLayout> slaves;
+    masters.host().push_back(makeParticle<Master>(materials, 0, {0.1, 0.0, 0.0}));
+    slaves.host().push_back(makeParticle<Slave>(materials, 1, {-0.1, 0.0, 0.0}));
+
+    // The old normal was +z. Both particles are at rest, so only the contact frame changes.
+    const Real sine60 = std::sqrt(3.0) / 2.0;
+    std::vector<contact> initial;
+    for (const Vec3& normal : {Vec3{sine60, 0.0, 0.5}, Vec3::unitX()})
+    {
+        auto value = makeContact(masters, 0, slaves, 0, 0.05);
+        value.setNormal(normal);
+        value.setArea(1.0);
+        value.setSlidingSpringDeformation(0.01 * Vec3::unitX());
+        value.setRollingSpringDeformation(0.02 * Vec3::unitX());
+        value.setTorsionalSpringDeformation(Vec3::zero());
+        initial.push_back(value);
+    }
+
+    const auto results = evaluate(masters, slaves, materials, pairs, initial);
+    const Vec3 rotatedTangent{0.5, 0.0, -sine60};
+    requireNear(results[0].slidingSpringDeformation(), 0.01 * rotatedTangent, "Sliding history did not follow the rotated tangent.");
+    constexpr bool isNodal = execution::contactTypeFor<Master, Slave>() == execution::contactType::levelSetLevelSet;
+    if constexpr (!isNodal)
+        requireNear(results[0].rollingSpringDeformation(), 0.02 * rotatedTangent, "Rolling history did not follow the rotated tangent.");
+
+    for (const auto& result : results)
+    {
+        requireNear(math::dot(result.slidingSpringDeformation(), result.normal()), 0.0, "Sliding history left the contact plane.");
+        requireNear(result.slidingElasticEnergy(), 0.5 * 10.0 * 0.01 * 0.01, "Changing the normal dissipated sliding energy.");
+        if constexpr (!isNodal)
+        {
+            requireNear(math::dot(result.rollingSpringDeformation(), result.normal()), 0.0, "Rolling history left the contact plane.");
+            requireNear(result.rollingElasticEnergy(), 0.5 * 20.0 * 0.02 * 0.02, "Changing the normal dissipated rolling energy.");
+        }
+    }
+}
+
+void testContactArithmeticLimits()
+{
+    materialContainer materials;
+    fillMaterials(materials);
+    materialPairContainer pairs(2);
+    auto& pair = pairs.at(0, 1);
+    pair.setLinearStiffness(1.0, 1.0, 1.0, 1.0);
+    pair.setDampingCoefficients(0.0, 0.0, 0.0, 0.0);
+    pair.setFrictionCoefficients(1.0, 1.0, 1.0);
+    particleContainer masters, slaves;
+    masters.host().push_back(makeParticle<particle>(materials, 0, Vec3::zero()));
+    slaves.host().push_back(makeParticle<particle>(materials, 1, Vec3::zero()));
+
+    // Each run starts a fresh contact and fresh particle accumulators on both backends.
+    const auto freshContact = [&] {
+        for (auto* storage : {&masters, &slaves})
+        {
+            storage->host()[0].setForce(Vec3::zero());
+            storage->host()[0].setTorque(Vec3::zero());
+        }
+        auto initial = makeContact(masters, 0, slaves, 0, 0.5);
+        initial.setPoint(Vec3::zero());
+        initial.setNormal(Vec3::unitZ());
+        initial.setOverlap(1.0);
+        initial.setSlidingSpringDeformation(Vec3::zero());
+        initial.setRollingSpringDeformation(Vec3::zero());
+        initial.setTorsionalSpringDeformation(Vec3::zero());
+        return initial;
+    };
+
+    // This input previously selected opposite tangent directions under host and device contraction.
+    auto initial = freshContact();
+    initial.setNormal({0.72375474036685272, -0.50968192746829577, 0.46519179765846302});
+    const Vec3 borderlineSpring{0.72375474036646126, -0.5096819274682961, 0.46519179765907176};
+    initial.setSlidingSpringDeformation(borderlineSpring);
+    initial.setRollingSpringDeformation(borderlineSpring);
+    const auto borderline = evaluate(masters, slaves, materials, pairs, {initial}).front();
+    requireNear(math::norm(borderline.slidingSpringDeformation()), math::norm(borderlineSpring), "Threshold projection changed the sliding length.");
+    requireNear(math::dot(borderline.slidingSpringDeformation(), initial.normal()), 0.0, "Threshold projection left the tangent plane.");
+
+    const Vec3 boost{0x1p53, 0.0, 0.0};
+    masters.host()[0].setVelocity(boost);
+    slaves.host()[0].setVelocity(boost);
+    masters.host()[0].setAngularVelocity(-Vec3::unitZ());
+    initial = freshContact();
+    initial.setPoint(Vec3::unitY());
+    const auto boosted = evaluate(masters, slaves, materials, pairs, {initial}, 0.5).front();
+    requireNear(boosted.slidingSpringDeformation(), {0.5, 0.0, 0.0}, "Common translation erased relative rotational slip.");
+
+    masters.host()[0].setVelocity({1.0e308, 5.0e307, 0.0});
+    slaves.host()[0].setVelocity(Vec3::zero());
+    masters.host()[0].setAngularVelocity({0.0, 0.0, 1.0e308});
+    const auto saturated = evaluate(masters, slaves, materials, pairs, {freshContact()}, 2.0).front();
+    const Vec3 direction = math::normalizedOrZero(Vec3{2.0, 1.0, 0.0});
+    requireNear(saturated.slidingSpringDeformation(), direction, "Overflowing sliding trial returned the wrong spring.");
+    requireNear(saturated.force(), Vec3::unitZ() - direction, "Overflowing sliding trial returned the wrong force.");
+    requireNear(saturated.torsionalSpringDeformation(), Vec3::unitZ(), "Overflowing axial trial returned the wrong spring.");
+    requireNear(saturated.torque(), -Vec3::unitZ(), "Overflowing axial trial returned the wrong torque.");
+
+    const Real limit = 1.0e80;
+    pair.setLinearStiffness(limit, 0.0, 0.0, 0.0);
+    pair.setDampingCoefficients(0.0, 2.0 * limit, 0.0, 0.0);
+    masters.host()[0].setVelocity(Vec3::unitX());
+    masters.host()[0].setAngularVelocity(Vec3::zero());
+    const auto damped = evaluate(masters, slaves, materials, pairs, {freshContact()}).front();
+    requireNear(damped.force() / limit, {-1.0, 0.0, 1.0}, "Large pure damping missed the Coulomb limit.");
+
+    pair.setLinearStiffness(1.5e308, 1.1e308, 0.0, 0.0);
+    pair.setDampingCoefficients(0.0, 2.0, 0.0, 0.0);
+    masters.host()[0].setVelocity({1.0e308, 0.0, 0.0});
+    initial = freshContact();
+    initial.setSlidingSpringDeformation(-Vec3::unitX());
+    const auto cancellingForces = evaluate(masters, slaves, materials, pairs, {initial}, 0.0).front();
+    requireNear(cancellingForces.force() / 1.0e308, {-0.9, 0.0, 1.5}, "Opposing elastic force must cancel an oversized dashpot before clipping.");
+}
+
 void testNodalContact(bool infiniteMass, bool linearEnabled, bool dampingEnabled, bool separating = false)
 {
     materialContainer materials;
@@ -345,6 +468,10 @@ int main()
                 for (bool dampingEnabled : {false, true})
                     testNodalContact(infiniteMass, linearEnabled, dampingEnabled);
         testNodalContact(false, false, true, true);
+        testContactArithmeticLimits();
+        testRotatingContactHistory<particle, particle>();
+        testRotatingContactHistory<particle, LSParticle>();
+        testRotatingContactHistory<LSParticle, LSParticle>();
         std::cout << "PASS CPU/CUDA two-switch pair laws, Hertz-Mindlin defaults, LS nodal weights, histories, energies and streamed scattering\n";
     }
     catch (const std::exception& error)

@@ -37,6 +37,7 @@ public:
     LSParticle(const Vec3& position, const Quaternion& orientation, const Vec3& velocity, const Vec3& angularVelocity) : particle(position, orientation, velocity, angularVelocity) {}
 
     Real boundingRadius() const noexcept { return particle::radius(); }
+    Real searchBoundingRadius() const noexcept { return searchBoundingRadius_; }
     const Vec3& gridNodeOrigin() const noexcept { return gridNodeOrigin_; }
     Real gridNodeInverseSpacing() const noexcept { return gridNodeInverseSpacing_; }
     const int3& gridNodeSize() const noexcept { return gridNodeSize_; }
@@ -89,6 +90,7 @@ public:
             return;
         }
 
+        searchBoundingRadius_ = descriptor.searchBoundingRadius_;
         gridNodeOrigin_ = descriptor.gridNodeOrigin_;
         gridNodeInverseSpacing_ = descriptor.gridNodeInverseSpacing_;
         gridNodeSize_ = descriptor.gridNodeSize_;
@@ -127,6 +129,7 @@ private:
     using particle::radius;
     using particle::setRadius;
 
+    Real searchBoundingRadius_{0.0};                  ///< Broad-phase radius copied from the shared descriptor.
     Vec3 gridNodeOrigin_{Vec3::zero()};               ///< Local position of grid node (0,0,0).
     Real gridNodeInverseSpacing_{0.0};                ///< Reciprocal Cartesian grid spacing.
     int3 gridNodeSize_{0, 0, 0};                      ///< Grid-node counts along each axis.

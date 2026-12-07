@@ -54,7 +54,7 @@ FUNDEM_MATH_HD inline Real harmonicMean(Real first, Real second) noexcept
 FUNDEM_MATH_HD inline Real springElasticEnergy(Real stiffness, Real deformation) noexcept { return stiffness > 0.0 ? 0.5 * stiffness * deformation * deformation : 0.0; }
 
 /** Returns vector linear-spring energy. */
-FUNDEM_MATH_HD inline Real springElasticEnergy(Real stiffness, const Vec3& deformation) noexcept { return stiffness > 0.0 ? 0.5 * stiffness * math::normSquared(deformation) : 0.0; }
+FUNDEM_MATH_HD inline Real springElasticEnergy(Real stiffness, const Vec3& deformation) noexcept { return stiffness > 0.0 ? math::dot(0.5 * deformation, stiffness * deformation) : 0.0; }
 
 /** Distributes rigid-pair damping mass to one active level-set surface node by area. */
 FUNDEM_MATH_HD inline Real nodalContactDampingMass(Real rigidPairEffectiveMass, Real nodeArea, Real activePatchArea) noexcept
@@ -82,7 +82,9 @@ FUNDEM_MATH_HD inline Vec3 relativeVelocityAtContactPoint(const Vec3& firstPosit
                                                           const Vec3& secondAngularVelocity,
                                                           const Vec3& contactPoint) noexcept
 {
-    return velocityAtContactPoint(firstPosition, firstVelocity, firstAngularVelocity, contactPoint) - velocityAtContactPoint(secondPosition, secondVelocity, secondAngularVelocity, contactPoint);
+    const Vec3 firstRotationalVelocity = math::cross(firstAngularVelocity, contactPoint - firstPosition);
+    const Vec3 secondRotationalVelocity = math::cross(secondAngularVelocity, contactPoint - secondPosition);
+    return (firstVelocity - secondVelocity) + (firstRotationalVelocity - secondRotationalVelocity);
 }
 
 /** Converts restitution coefficient to the nondimensional linear dashpot factor. */
@@ -102,61 +104,137 @@ FUNDEM_MATH_HD inline Real contactDampingCoefficient(Real dissipation, Real damp
     return dissipation > 0.0 && dampingMass > 0.0 && stiffness > 0.0 ? 2.0 * dissipation * math::detail::sqrt(dampingMass * stiffness) : 0.0;
 }
 
-/**
- * Scales only the damping force so the total tangential force stays inside the Coulomb disk.
- *
- * Let F(alpha) = Fe + alpha Fd, 0 <= alpha <= 1, and L = mu |Fn|. If the full trial force
- * lies outside ||F|| <= L, the boundary intersection follows from
- *
- *     a alpha^2 + 2 b alpha + c = 0,
- *     a = Fd.Fd,  b = Fe.Fd,  c = Fe.Fe - L^2.
- *
- * Fe has already undergone radial return, so c <= 0. The positive root is evaluated with
- * an anti-cancellation branch. This function never changes the elastic spring history.
- */
-FUNDEM_MATH_HD inline Vec3 limitDampingWithinCoulombDisk(const Vec3& elasticForce, const Vec3& dampingForce, Real frictionLimit) noexcept
+namespace contact_detail
+{
+
+// Explicit rounding keeps the near-parallel branch identical across host and CUDA builds.
+FUNDEM_MATH_HD inline Real fused(Real left, Real right, Real addend) noexcept
+{
+#if defined(__CUDA_ARCH__)
+    return ::fma(left, right, addend);
+#else
+    return std::fma(left, right, addend);
+#endif
+}
+
+FUNDEM_MATH_HD inline Real dotRounded(const Vec3& first, const Vec3& second) noexcept
+{
+    return fused(first.x, second.x, fused(first.y, second.y, first.z * second.z));
+}
+
+FUNDEM_MATH_HD inline Vec3 crossRounded(const Vec3& first, const Vec3& second) noexcept
+{
+    return {fused(first.y, second.z, -first.z * second.y),
+            fused(first.z, second.x, -first.x * second.z),
+            fused(first.x, second.y, -first.y * second.x)};
+}
+
+FUNDEM_MATH_HD inline Vec3 addScaled(const Vec3& base, const Vec3& increment, Real factor) noexcept
+{
+    return {fused(factor, increment.x, base.x), fused(factor, increment.y, base.y), fused(factor, increment.z, base.z)};
+}
+
+FUNDEM_MATH_HD inline Vec3 scaleByPowerOfTwo(const Vec3& value, int exponent) noexcept
+{
+    return {::ldexp(value.x, exponent), ::ldexp(value.y, exponent), ::ldexp(value.z, exponent)};
+}
+
+/** Returns the total force at the first admissible intersection with the Coulomb circle. */
+FUNDEM_MATH_HD inline Vec3 limitDamping(const Vec3& elasticForce, const Vec3& dampingVelocity, Real dampingCoefficient, Real frictionLimit) noexcept
+{
+    const Vec3 trialForce = addScaled(elasticForce, dampingVelocity, dampingCoefficient);
+    if (math::norm(trialForce) <= frictionLimit)
+        return trialForce;
+
+    const Vec3 direction = math::normalizedOrZero(dampingVelocity, 0.0);
+    const Vec3 scaledElastic = elasticForce / frictionLimit;
+    const Real alongDamping = math::dot(scaledElastic, direction);
+    const Real radialGap = math::detail::max(0.0, 1.0 - math::normSquared(scaledElastic));
+    const Real root = math::detail::sqrt(alongDamping * alongDamping + radialGap);
+    const Real distance = alongDamping > 0.0 ? radialGap / (root + alongDamping) : root - alongDamping;
+    return frictionLimit * (scaledElastic + distance * direction);
+}
+
+/** Integrates an already oriented spring, scaling an overflowing trial before applying the finite force limit. */
+FUNDEM_MATH_HD inline Vec3 integrateSpring(Vec3& deformation, const Vec3& velocity, Real stiffness,
+                                           Real dampingCoefficient, Real timeStep, Real frictionLimit) noexcept
 {
     if (frictionLimit <= 0.0)
     {
+        deformation = Vec3::zero();
         return Vec3::zero();
     }
 
-    const Real limitSquared = frictionLimit * frictionLimit;
-    const Vec3 fullTrialForce = elasticForce + dampingForce;
-    if (math::normSquared(fullTrialForce) <= limitSquared)
+    Vec3 elasticForce{};
+    if (stiffness > 0.0)
     {
-        return fullTrialForce;
+        const Vec3 trialDeformation = addScaled(deformation, velocity, timeStep);
+        Vec3 directionSource = trialDeformation;
+        if (math::isFinite(trialDeformation))
+        {
+            elasticForce = -stiffness * trialDeformation;
+        }
+        else
+        {
+            // Scale the entire sum by the same exact power of two to retain its direction.
+            int timeStepExponent, stiffnessExponent;
+            ::frexp(timeStep, &timeStepExponent);
+            const int shift = (timeStepExponent > 0 ? timeStepExponent : 0) + 1;
+            directionSource = addScaled(scaleByPowerOfTwo(deformation, -shift), velocity, ::ldexp(timeStep, -shift));
+            const Real stiffnessFraction = ::frexp(-stiffness, &stiffnessExponent);
+            elasticForce = scaleByPowerOfTwo(stiffnessFraction * directionSource, stiffnessExponent + shift);
+        }
+        deformation = trialDeformation;
+        if (math::norm(elasticForce) > frictionLimit)
+        {
+            elasticForce = -frictionLimit * math::normalizedOrZero(directionSource, 0.0);
+            deformation = -elasticForce / stiffness;
+        }
+    }
+    else
+    {
+        deformation = Vec3::zero();
+    }
+    return dampingCoefficient == 0.0 ? elasticForce : limitDamping(elasticForce, -velocity, dampingCoefficient, frictionLimit);
+}
+
+} // namespace contact_detail
+
+/** Adds the admissible fraction of damping to an elastic force already inside the Coulomb disk. */
+FUNDEM_MATH_HD inline Vec3 limitDampingWithinCoulombDisk(const Vec3& elasticForce, const Vec3& dampingForce, Real frictionLimit) noexcept
+{
+    if (frictionLimit <= 0.0)
+        return Vec3::zero();
+    return contact_detail::limitDamping(elasticForce, dampingForce, 1.0, frictionLimit);
+}
+
+/** Transfers a spring to the new contact tangent plane while preserving its stored length. */
+FUNDEM_MATH_HD inline Vec3 transportTangentialSpring(const Vec3& deformation, const Vec3& contactNormal) noexcept
+{
+    const Real scale = math::detail::maxAbs(deformation.x, deformation.y, deformation.z);
+    if (scale == 0.0)
+    {
+        return deformation;
     }
 
-    const Real a = math::normSquared(dampingForce);
-    if (a == 0.0)
-    {
-        const Real elasticForceLength = math::norm(elasticForce);
-        return elasticForceLength > frictionLimit ? (frictionLimit / elasticForceLength) * elasticForce : elasticForce;
-    }
+    const Vec3 scaledDeformation = deformation / scale;
+    const Real normalComponent = contact_detail::dotRounded(scaledDeformation, contactNormal);
+    if (normalComponent == 0.0)
+        return deformation;
 
-    const Real b = math::dot(elasticForce, dampingForce);
-    const Real c = math::normSquared(elasticForce) - limitSquared;
-    const Real discriminant = b * b - a * c;
-    const Real squareRoot = math::detail::sqrt(discriminant > 0.0 ? discriminant : 0.0);
-
-    Real positiveRoot = (-b + squareRoot) / a;
-    if (b >= 0.0)
+    Vec3 tangentDirection = contact_detail::crossRounded(contactNormal, contact_detail::crossRounded(scaledDeformation, contactNormal));
+    Real directionSquared = contact_detail::dotRounded(tangentDirection, tangentDirection);
+    if (directionSquared <= math::defaultToleranceSquared)
     {
-        const Real denominator = b + squareRoot;
-        positiveRoot = denominator > 0.0 ? -c / denominator : 0.0;
+        // A spring parallel to the new normal does not select a tangent direction.
+        const Vec3 referenceAxis = math::detail::abs(contactNormal.x) < math::detail::abs(contactNormal.y) ? Vec3::unitX() : Vec3::unitY();
+        tangentDirection = contact_detail::crossRounded(referenceAxis, contactNormal);
+        if (normalComponent < 0.0)
+            tangentDirection = -tangentDirection;
+        directionSquared = contact_detail::dotRounded(tangentDirection, tangentDirection);
     }
-
-    Real dampingScale = positiveRoot;
-    if (dampingScale < 0.0)
-    {
-        dampingScale = 0.0;
-    }
-    else if (dampingScale > 1.0)
-    {
-        dampingScale = 1.0;
-    }
-    return elasticForce + dampingScale * dampingForce;
+    tangentDirection /= math::detail::sqrt(directionSquared);
+    return (math::detail::sqrt(contact_detail::dotRounded(scaledDeformation, scaledDeformation)) * tangentDirection) * scale;
 }
 
 /** Integrates a tangential spring, performs Coulomb radial return, and adds admissible damping. */
@@ -170,28 +248,9 @@ FUNDEM_MATH_HD inline Vec3 integrateTangentialSpringForce(Vec3& springDeformatio
                                                           Real timeStep) noexcept
 {
     const Real frictionLimit = frictionCoefficient * absoluteNormalForce;
-    if (frictionLimit <= 0.0)
-    {
-        springDeformation = Vec3::zero();
-        return Vec3::zero();
-    }
-    if (stiffness <= 0.0)
-    {
-        springDeformation = Vec3::zero();
-        return limitDampingWithinCoulombDisk(Vec3::zero(), -dampingCoefficient * springVelocity, frictionLimit);
-    }
-
-    springDeformation -= math::dot(springDeformation, contactNormal) * contactNormal;
-    springDeformation += timeStep * springVelocity;
-    Vec3 elasticForce = -stiffness * springDeformation;
-    const Real elasticForceLength = math::norm(elasticForce);
-    if (elasticForceLength > frictionLimit)
-    {
-        elasticForce *= frictionLimit / elasticForceLength;
-        springDeformation = -elasticForce / stiffness;
-    }
-
-    return limitDampingWithinCoulombDisk(elasticForce, -dampingCoefficient * springVelocity, frictionLimit);
+    if (frictionLimit > 0.0 && stiffness > 0.0)
+        springDeformation = transportTangentialSpring(springDeformation, contactNormal);
+    return contact_detail::integrateSpring(springDeformation, springVelocity, stiffness, dampingCoefficient, timeStep, frictionLimit);
 }
 
 /** Integrates the normal-axis torsional spring subject to its friction limit. */
@@ -205,27 +264,9 @@ FUNDEM_MATH_HD inline Vec3 integrateTorsionalSpringForce(Vec3& springDeformation
                                                          Real timeStep) noexcept
 {
     const Real frictionLimit = frictionCoefficient * absoluteNormalForce;
-    if (frictionLimit <= 0.0)
-    {
-        springDeformation = Vec3::zero();
-        return Vec3::zero();
-    }
-    if (stiffness <= 0.0)
-    {
-        springDeformation = Vec3::zero();
-        return limitDampingWithinCoulombDisk(Vec3::zero(), -dampingCoefficient * math::dot(springVelocity, contactNormal) * contactNormal, frictionLimit);
-    }
-
-    springDeformation = math::dot(springDeformation + timeStep * springVelocity, contactNormal) * contactNormal;
-    Vec3 elasticForce = -stiffness * springDeformation;
-    const Real elasticForceLength = math::norm(elasticForce);
-    if (elasticForceLength > frictionLimit)
-    {
-        elasticForce *= frictionLimit / elasticForceLength;
-        springDeformation = -elasticForce / stiffness;
-    }
-
-    return limitDampingWithinCoulombDisk(elasticForce, -dampingCoefficient * springVelocity, frictionLimit);
+    springDeformation = math::dot(springDeformation, contactNormal) * contactNormal;
+    const Vec3 axialVelocity = math::dot(springVelocity, contactNormal) * contactNormal;
+    return contact_detail::integrateSpring(springDeformation, axialVelocity, stiffness, dampingCoefficient, timeStep, frictionLimit);
 }
 
 /** Computes signed normal and sliding force using caller-supplied damping; the reported normal magnitude remains nonnegative. */

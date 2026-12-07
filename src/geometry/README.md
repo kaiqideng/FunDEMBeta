@@ -6,7 +6,7 @@
 
 | Type | Responsibility |
 | --- | --- |
-| `LSGeometryDescriptor` | Store grid origin, inverse spacing, `int3` size, three offsets, bounding radius, volume, and unit-density inertia |
+| `LSGeometryDescriptor` | Store grid origin, inverse spacing, `int3` size, three offsets, physical and search bounding radii, volume, and unit-density inertia |
 | `LSGridNode` | Store one signed-distance value |
 | `LSSurfaceNode` | Store a local position and nodal area |
 | `LSSurfaceTriangle` | Store local `int3` connectivity |
@@ -18,6 +18,7 @@
 - `LSInfo::buildLSGrid(..., isFixed=true)` preserves the input local frame and stores zero volume and inertia; an `LSParticle` using this geometry has infinite mass.
 - Without an explicit `isFixed` argument, particle shapes default to movable geometry and wall types default to fixed geometry, including through `LSInfo&`. `BoxParticle` defaults to movable despite inheriting from `BoxWall`; passing `false` explicitly allows movable wall geometry.
 - `add(const levelset::LSInfo&)` validates and copies the built geometry and its cached metadata, then computes nodal areas in the accepted local frame.
+- Geometry import computes a conservative search radius covering the supplied physical radius, the surface nodes and the sampled distance field. For a sphere of radius `r`, a trilinear sample that reports distance at most `r` lies within `searchBoundingRadius + r` of the local origin. Search bounds include a floating-point allowance at tangency.
 - Grid products and combined descriptor, SDF-node, surface-node and triangle counts are checked against the existing `int` index range before multiplication, offset conversion or reserve. Grid spacing also requires a finite reciprocal. Rejection preserves the accepted arrays and stable geometry indices.
 - With triangles, one third of each triangle area is accumulated into each of its three nodes.
 - Without triangles, the bounding-sphere area is distributed uniformly as a fallback nodal area.

@@ -147,6 +147,46 @@ void testDampingWithoutSprings()
     require(torsional == math::Vec3::zero(), "A disabled torsional spring retained elastic history.");
 }
 
+void testSlidingIncrementAfterNormalRotation()
+{
+    const math::Vec3 normal{0.8, 0.0, 0.6};
+    const math::Vec3 tangent{0.6, 0.0, -0.8};
+    math::Vec3 sliding{0.01, 0.0, 0.0};
+    Real normalForce{};
+    const auto force = execution::calculateLinearContactForce(normalForce, sliding, 0.2 * tangent, normal, 0.02, 0.01, 100.0, 10.0, 1.0, 0.0, 0.0);
+    // Transfer preserves the previous 0.01, then this step contributes another 0.002.
+    const math::Vec3 expectedSliding = 0.012 * tangent;
+    near(math::norm(sliding - expectedSliding), 0.0, "Sliding increment must follow length-preserving history transfer.");
+    near(math::norm(force - (2.0 * normal - 10.0 * expectedSliding)), 0.0, "Rotated sliding history produced the wrong force.");
+}
+
+void testContactArithmeticLimits()
+{
+    using math::Vec3;
+    const Vec3 boost{0x1p53, 0.0, 0.0};
+    const Vec3 slip = execution::relativeVelocityAtContactPoint({}, boost, -Vec3::unitZ(), {}, boost, {}, Vec3::unitY());
+    near(math::norm(slip - Vec3::unitX()), 0.0, "A common translational velocity erased relative rotational slip.");
+
+    Vec3 sliding{}, torsion{};
+    const Vec3 velocity{1.0e308, 5.0e307, 0.0};
+    const Vec3 direction = math::normalizedOrZero(Vec3{2.0, 1.0, 0.0});
+    const Vec3 slidingForce = execution::integrateTangentialSpringForce(sliding, velocity, Vec3::unitZ(), 1.0, 1.0, 1.0, 0.0, 2.0);
+    near(math::norm(sliding - direction), 0.0, "An overflowing trial displacement changed the direction of the returned spring.");
+    near(math::norm(slidingForce + direction), 0.0, "An overflowing trial displacement defeated the sliding limit.");
+    const Vec3 torsionalForce = execution::integrateTorsionalSpringForce(torsion, {0.0, 0.0, 1.0e308}, Vec3::unitZ(), 1.0, 1.0, 1.0, 0.0, 2.0);
+    near(math::norm(torsion - Vec3::unitZ()), 0.0, "An overflowing twist did not retain its axial spring.");
+    near(math::norm(torsionalForce + Vec3::unitZ()), 0.0, "An overflowing twist defeated the torsional limit.");
+
+    const Real limit = 1.0e80;
+    const Vec3 pureDashpot = execution::limitDampingWithinCoulombDisk({}, {2.0 * limit, 0.0, 0.0}, limit);
+    near(math::norm(pureDashpot / limit - Vec3::unitX()), 0.0, "Large pure damping did not reach the Coulomb limit.");
+    const Vec3 mixed = execution::limitDampingWithinCoulombDisk({0.6 * limit, 0.0, 0.0}, {0.0, 2.0 * limit, 0.0}, limit);
+    near(math::norm(mixed / limit - Vec3{0.6, 0.8, 0.0}), 0.0, "Large perpendicular damping missed the Coulomb circle.");
+    sliding = -Vec3::unitX();
+    const Vec3 cancellation = execution::integrateTangentialSpringForce(sliding, {1.0e308, 0.0, 0.0}, Vec3::unitZ(), 1.5e308, 1.0, 1.1e308, 2.0, 0.0);
+    near(cancellation.x / 1.0e308, -0.9, "Opposing elastic force must cancel an oversized dashpot before clipping.");
+}
+
 void testSignedNormalResponse()
 {
     using math::Vec3;
@@ -245,6 +285,8 @@ int main()
         testGroupActivation();
         testNodalDistribution();
         testDampingWithoutSprings();
+        testSlidingIncrementAfterNormalRotation();
+        testContactArithmeticLimits();
         testSignedNormalResponse();
         testMissingLSConfiguration();
         testMaterialClone();

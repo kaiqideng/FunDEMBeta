@@ -117,7 +117,8 @@ __device__ bool detectSpherePair(math::Vec3& point,
                                  int masterIndex,
                                  int slaveIndex) noexcept
 {
-    if (spheres.inverseMass_[masterIndex] == 0.0 && spheres.inverseMass_[slaveIndex] == 0.0)
+    if (!execution::ownsSpherePair(masterIndex, spheres.radius_[masterIndex], spheres.inverseMass_[masterIndex],
+                                   slaveIndex, spheres.radius_[slaveIndex], spheres.inverseMass_[slaveIndex]))
     {
         return false;
     }
@@ -141,6 +142,11 @@ __device__ bool detectSphereLevelSetPair(math::Real& overlap,
                                          int levelSetIndex) noexcept
 {
     const int geometryIndex = levelSet.geometryIndex_[levelSetIndex];
+    if (!execution::boundingSpheresOverlap(sphere.position_[sphereIndex], sphere.radius_[sphereIndex],
+                                           levelSet.body_.position_[levelSetIndex], geometries.descriptors_.searchBoundingRadius_[geometryIndex]))
+    {
+        return false;
+    }
     return execution::detectLevelSetContact(overlap,
                                             normal,
                                             geometries.gridNodes_.signedDistance_,
@@ -161,11 +167,11 @@ __device__ bool detectSurfaceNodePair(math::Real& overlap,
                                       const levelSetGeometryDeviceView& geometries,
                                       int slaveIndex) noexcept
 {
-    if (math::distanceSquared(surfaceNodePosition, slave.body_.position_[slaveIndex]) > slave.body_.radius_[slaveIndex] * slave.body_.radius_[slaveIndex])
+    const int geometryIndex = slave.geometryIndex_[slaveIndex];
+    if (!execution::boundingSpheresOverlap(surfaceNodePosition, 0.0, slave.body_.position_[slaveIndex], geometries.descriptors_.searchBoundingRadius_[geometryIndex]))
     {
         return false;
     }
-    const int geometryIndex = slave.geometryIndex_[slaveIndex];
     return execution::detectLevelSetContact(overlap,
                                             normal,
                                             geometries.gridNodes_.signedDistance_,
@@ -199,10 +205,6 @@ __global__ void countSphereContactsKernel(neighborRange::device_type ranges, par
     int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
-        if (slaveLevel == firstLevel && masterIndex >= slaveIndex)
-        {
-            continue;
-        }
         math::Vec3 point;
         math::Vec3 normal;
         math::Real overlap;
@@ -239,11 +241,6 @@ __global__ void writeSphereContactsKernel(contactOutputDeviceView contacts,
     int slaveLevel = -1;
     while (search.next(slaveIndex, slaveLevel))
     {
-        if (slaveLevel == firstLevel && masterIndex >= slaveIndex)
-        {
-            continue;
-        }
-
         math::Vec3 point;
         math::Vec3 normal;
         math::Real overlap;
@@ -354,7 +351,11 @@ __global__ void writeSphereLevelSetContactsKernel(contactOutputDeviceView contac
     }
 }
 
-__global__ void countLevelSetNeighborsKernel(neighborRange::device_type ranges, levelSetParticleDeviceView particles, spatialGridDeviceView spatialGrid, int particleCount)
+__global__ void countLevelSetNeighborsKernel(neighborRange::device_type ranges,
+                                             levelSetParticleDeviceView particles,
+                                             const math::Real* geometrySearchRadii,
+                                             spatialGridDeviceView spatialGrid,
+                                             int particleCount)
 {
     const int masterIndex = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (masterIndex >= particleCount)
@@ -369,7 +370,8 @@ __global__ void countLevelSetNeighborsKernel(neighborRange::device_type ranges, 
 
     const math::Real masterRadius = particles.body_.radius_[masterIndex];
     const int firstLevel = spatialGridLevelIndex(2.0 * masterRadius, spatialGrid);
-    spatialGridSearch search(spatialGrid, particles.body_.position_[masterIndex], masterRadius, firstLevel);
+    const math::Real masterSearchRadius = geometrySearchRadii[particles.geometryIndex_[masterIndex]];
+    spatialGridSearch search(spatialGrid, particles.body_.position_[masterIndex], masterSearchRadius, firstLevel);
     int neighborCount = 0;
     int slaveIndex = -1;
     int slaveLevel = -1;
@@ -381,7 +383,8 @@ __global__ void countLevelSetNeighborsKernel(neighborRange::device_type ranges, 
         {
             continue;
         }
-        neighborCount += execution::boundingSpheresOverlap(particles.body_.position_[masterIndex], masterRadius, particles.body_.position_[slaveIndex], particles.body_.radius_[slaveIndex]) ? 1 : 0;
+        const math::Real slaveSearchRadius = geometrySearchRadii[particles.geometryIndex_[slaveIndex]];
+        neighborCount += execution::boundingSpheresOverlap(particles.body_.position_[masterIndex], masterSearchRadius, particles.body_.position_[slaveIndex], slaveSearchRadius) ? 1 : 0;
     }
     ranges.count_[masterIndex] = neighborCount;
 }
@@ -389,6 +392,7 @@ __global__ void countLevelSetNeighborsKernel(neighborRange::device_type ranges, 
 __global__ void writeLevelSetNeighborsKernel(neighborRange::device_type ranges,
                                              particleNeighbor::device_type neighbors,
                                              levelSetParticleDeviceView particles,
+                                             const math::Real* geometrySearchRadii,
                                              spatialGridDeviceView spatialGrid,
                                              int particleCount)
 {
@@ -404,7 +408,8 @@ __global__ void writeLevelSetNeighborsKernel(neighborRange::device_type ranges,
 
     const math::Real masterRadius = particles.body_.radius_[masterIndex];
     const int firstLevel = spatialGridLevelIndex(2.0 * masterRadius, spatialGrid);
-    spatialGridSearch search(spatialGrid, particles.body_.position_[masterIndex], masterRadius, firstLevel);
+    const math::Real masterSearchRadius = geometrySearchRadii[particles.geometryIndex_[masterIndex]];
+    spatialGridSearch search(spatialGrid, particles.body_.position_[masterIndex], masterSearchRadius, firstLevel);
     const int writeOffset = rangeBegin(ranges.prefixSum_, masterIndex);
     int localNeighborIndex = 0;
     int slaveIndex = -1;
@@ -417,7 +422,8 @@ __global__ void writeLevelSetNeighborsKernel(neighborRange::device_type ranges,
         {
             continue;
         }
-        if (!execution::boundingSpheresOverlap(particles.body_.position_[masterIndex], masterRadius, particles.body_.position_[slaveIndex], particles.body_.radius_[slaveIndex]))
+        const math::Real slaveSearchRadius = geometrySearchRadii[particles.geometryIndex_[slaveIndex]];
+        if (!execution::boundingSpheresOverlap(particles.body_.position_[masterIndex], masterSearchRadius, particles.body_.position_[slaveIndex], slaveSearchRadius))
         {
             continue;
         }
@@ -572,20 +578,9 @@ void launchWriteSphereContacts(contactOutputDeviceView contacts,
     host_device_detail::checkCuda(cudaGetLastError(), "writeSphereContactsKernel launch");
 }
 
-void launchCountLevelSetNeighbors(neighborRange::device_type ranges, levelSetParticleDeviceView particles, spatialGridDeviceView spatialGrid, int particleCount, cudaStream_t stream)
-{
-    if (particleCount <= 0)
-    {
-        return;
-    }
-    const int blockCount = (particleCount + blockSize - 1) / blockSize;
-    countLevelSetNeighborsKernel<<<blockCount, blockSize, 0, stream>>>(ranges, particles, spatialGrid, particleCount);
-    host_device_detail::checkCuda(cudaGetLastError(), "countLevelSetNeighborsKernel launch");
-}
-
-void launchWriteLevelSetNeighbors(neighborRange::device_type ranges,
-                                  particleNeighbor::device_type neighbors,
+void launchCountLevelSetNeighbors(neighborRange::device_type ranges,
                                   levelSetParticleDeviceView particles,
+                                  const math::Real* geometrySearchRadii,
                                   spatialGridDeviceView spatialGrid,
                                   int particleCount,
                                   cudaStream_t stream)
@@ -595,7 +590,24 @@ void launchWriteLevelSetNeighbors(neighborRange::device_type ranges,
         return;
     }
     const int blockCount = (particleCount + blockSize - 1) / blockSize;
-    writeLevelSetNeighborsKernel<<<blockCount, blockSize, 0, stream>>>(ranges, neighbors, particles, spatialGrid, particleCount);
+    countLevelSetNeighborsKernel<<<blockCount, blockSize, 0, stream>>>(ranges, particles, geometrySearchRadii, spatialGrid, particleCount);
+    host_device_detail::checkCuda(cudaGetLastError(), "countLevelSetNeighborsKernel launch");
+}
+
+void launchWriteLevelSetNeighbors(neighborRange::device_type ranges,
+                                  particleNeighbor::device_type neighbors,
+                                  levelSetParticleDeviceView particles,
+                                  const math::Real* geometrySearchRadii,
+                                  spatialGridDeviceView spatialGrid,
+                                  int particleCount,
+                                  cudaStream_t stream)
+{
+    if (particleCount <= 0)
+    {
+        return;
+    }
+    const int blockCount = (particleCount + blockSize - 1) / blockSize;
+    writeLevelSetNeighborsKernel<<<blockCount, blockSize, 0, stream>>>(ranges, neighbors, particles, geometrySearchRadii, spatialGrid, particleCount);
     host_device_detail::checkCuda(cudaGetLastError(), "writeLevelSetNeighborsKernel launch");
 }
 
@@ -749,9 +761,10 @@ void launchLevelSetLevelSetContactDetection(interactionContainer& interactions,
 
     const levelSetParticleDeviceView particleView = makeLevelSetParticleDeviceView(LSParticles);
     const int particleCount = static_cast<int>(LSParticles.deviceSize());
-    launchCountLevelSetNeighbors(interactions.particleNeighborRanges(), particleView, spatialGrid, particleCount, stream);
+    const math::Real* geometrySearchRadii = geometries.descriptors().searchBoundingRadius_;
+    launchCountLevelSetNeighbors(interactions.particleNeighborRanges(), particleView, geometrySearchRadii, spatialGrid, particleCount, stream);
     interactions.resizeParticleNeighborList(stream);
-    launchWriteLevelSetNeighbors(interactions.particleNeighborRanges(), interactions.particleNeighborList(), particleView, spatialGrid, particleCount, stream);
+    launchWriteLevelSetNeighbors(interactions.particleNeighborRanges(), interactions.particleNeighborList(), particleView, geometrySearchRadii, spatialGrid, particleCount, stream);
 
     launchCountLevelSetContacts(interactions, surfaceNodeMappings, LSParticles, geometries, stream);
     interactions.contactCount(stream);

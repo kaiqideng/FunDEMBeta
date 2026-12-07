@@ -4,6 +4,8 @@
  */
 #include "TestSupport.h"
 #include "ContactSamplingCases.h"
+#include "LSContactBoundsCases.h"
+#include "execution/contactDetection.h"
 #include "data/myLSObject.h"
 #include "execution/cuda/contactDetectionKernel.cuh"
 #include "execution/cuda/spatialGridKernel.cuh"
@@ -202,8 +204,7 @@ struct DrumFixture {
                     const auto& second = particles.host()[slave];
                     if (second.inverseMass() != 0.0 && (first.boundingRadius() > second.boundingRadius() || (first.boundingRadius() == second.boundingRadius() && master >= slave)))
                         continue;
-                    const Real separation = first.boundingRadius() + second.boundingRadius();
-                    if (math::distanceSquared(first.position(), second.position()) <= separation * separation)
+                    if (execution::boundingSpheresOverlap(first.position(), first.searchBoundingRadius(), second.position(), second.searchBoundingRadius()))
                         expected.insert(static_cast<int>(slave));
                 }
             require(seen == expected, "CUDA candidates disagree with an independent all-pairs bounding-sphere query at owner " + std::to_string(master));
@@ -239,6 +240,44 @@ struct DrumFixture {
 };
 
 __global__ void samplerDomainKernel(int* result) { *result = fundem::test::contactSamplingDomainCases(); }
+
+void checkSearchBounds()
+{
+    TestStream stream;
+    materialContainer materials;
+    materials.host().push_back(material{1.e9, .25, .1, 1.0});
+    LSGeometryContainer geometries;
+    LSParticleContainer capsules, boxes;
+    particleContainer spheres;
+    test::addCapsuleTipPair(materials, geometries, capsules, spheres);
+    test::addTouchingBoxes(materials, geometries, boxes);
+    geometries.copyHostToDeviceAsync(stream);
+    spheres.copyHostToDeviceAsync(stream);
+    capsules.copyHostToDeviceAsync(stream);
+    boxes.copyHostToDeviceAsync(stream);
+
+    interactionContainer spherePairs;
+    spherePairs.initializeDevice(spheres, stream);
+    // With the smaller node radius, the second grid puts the capsule center just outside the visited cells.
+    for (Real lowerX : {-3.5, -2.95})
+    {
+        spatialGridContainer grid;
+        grid.set(capsules, {lowerX, -2, -2}, {lowerX + 12, 2, 2}, stream);
+        cuda::launchBuildSpatialGrid(grid, capsules, stream);
+        cuda::launchSphereLevelSetContactDetection(spherePairs, spheres, capsules, geometries, grid.device(), stream);
+        spherePairs.contacts().copyDeviceToHost(stream);
+        test::checkCapsuleTipContacts(spherePairs.contacts());
+    }
+
+    spatialGridContainer grid;
+    grid.set(boxes, {-3, -3, -3}, {3, 3, 3}, stream);
+    cuda::launchBuildSpatialGrid(grid, boxes, stream);
+    interactionContainer nodePairs;
+    nodePairs.initializeDevice(boxes, geometries, stream);
+    cuda::launchLevelSetLevelSetContactDetection(nodePairs, boxes, geometries, grid.device(), stream);
+    nodePairs.contacts().copyDeviceToHost(stream);
+    test::checkTouchingBoxContacts(nodePairs.contacts(), boxes.host().front());
+}
 
 void checkSamplerDomain()
 {
@@ -335,6 +374,7 @@ int main()
     try
     {
         checkSamplerDomain();
+        checkSearchBounds();
         checkDrumCandidates();
         for (const auto mode : {executionMode::CPU, executionMode::GPU, executionMode::Hybrid})
             checkDynamic(mode);

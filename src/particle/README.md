@@ -123,7 +123,7 @@ An `LSParticle` has two intentionally different geometry access paths:
 - Host CPU search reads the copied grid and surface ranges stored with the particle for contiguous access.
 - CUDA kernels read the shared `LSGeometryContainer` through `geometryIndex_` to avoid repeating geometry arrays on the device.
 
-`setGeometry()` reads the volume, bounding radius, and unit-density inertia from the descriptor. Volume and inertia combine with the material density to give the rigid-body mass and inertia. Fixed geometry keeps its positive bounding radius for search and stores zero volume and inertia so the rigid body has infinite mass.
+`setGeometry()` reads the volume, bounding radii, and unit-density inertia from the descriptor. The physical radius determines size ordering, and `searchBoundingRadius()` supplies the conservative extent for contact search. Volume and inertia combine with the material density to give the rigid-body mass and inertia. Fixed geometry stores zero volume and inertia so the rigid body has infinite mass.
 
 An LS–LS Contact stores its master-local surface-node index. Each expanded `surfaceNodeMapping` row pairs that index and the LS owner with the shared geometry surface-node index used for device reads.
 

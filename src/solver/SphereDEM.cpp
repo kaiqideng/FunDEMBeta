@@ -2,6 +2,7 @@
 #include "runtimeParticleMutation.h"
 
 #include "data/energyOutput.h"
+#include "execution/contactDetection.h"
 #include "execution/cpu/particleFunctions.h"
 
 #include <stdexcept>
@@ -139,7 +140,7 @@ void SphereDEM::restoreInitialContacts(std::vector<contact> values, execution::c
     const bool cross = type == execution::contactType::sphereLevelSet;
     if (!cross && type != execution::contactType::sphereSphere)
         throw std::invalid_argument("The saved contact family is unsupported.");
-    for (const auto& value : values)
+    for (auto& value : values)
     {
         const int master = value.masterParticleIndex(), slave = value.slaveParticleIndex();
         const int slaveCount = cross ? static_cast<int>(LSParticles().hostSize()) : static_cast<int>(spheres_.hostSize());
@@ -148,6 +149,22 @@ void SphereDEM::restoreInitialContacts(std::vector<contact> values, execution::c
             !math::isFinite(value.slidingSpringDeformation()) || !math::isFinite(value.rollingSpringDeformation()) ||
             !math::isFinite(value.torsionalSpringDeformation()))
             throw std::invalid_argument("The saved sphere contact endpoints or spring history are invalid.");
+        if (!cross)
+        {
+            const auto& first = spheres_.host()[master];
+            const auto& second = spheres_.host()[slave];
+            if (execution::ownsSpherePair(slave, second.radius(), second.inverseMass(), master, first.radius(), first.inverseMass()))
+            {
+                // Older checkpoints may have used particle indices or grid levels to choose the owner.
+                value.setMasterSlaveParticle(spheres_, slave, master);
+                value.setNormal(-value.normal());
+                value.*contact::forceField::member = -value.force();
+                value.*contact::torqueField::member = -value.torque();
+                value.setSlidingSpringDeformation(-value.slidingSpringDeformation());
+                value.setTorsionalSpringDeformation(-value.torsionalSpringDeformation());
+                // Both operands of the rolling-velocity cross product reverse, preserving the rolling spring.
+            }
+        }
     }
     (cross ? sphereLSInteractions_ : sphereInteractions_).contacts().host() = std::move(values);
     invalidateContinuation();

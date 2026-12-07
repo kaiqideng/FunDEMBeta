@@ -8,6 +8,7 @@
 #include "math/Vector3.h"
 #include "particle.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -104,6 +105,7 @@ using spatialGridCellContainer = hostAoSDeviceSoA<spatialGridCell, spatialGridCe
 /** Geometry and packed storage ranges of one spatial-grid level. */
 struct spatialGridLevel {
     math::Real maximumDiameter_{0.0};                ///< Largest particle diameter assigned to this level.
+    math::Real maximumSearchRadius_{0.0};            ///< Query reach for this diameter band, including all particle search bounds.
     math::Vec3 inverseCellSize_{math::Vec3::zero()}; ///< Reciprocal cell dimensions.
     int3 size_{1, 1, 1};                             ///< Cell counts along each axis.
     int particleBegin_{0};                           ///< Inclusive level range in sorted particle storage.
@@ -275,6 +277,7 @@ public:
         maximumBoundary_ = maximumBoundary;
         auto& level = levels_[0];
         level.maximumDiameter_ = cellSize;
+        level.maximumSearchRadius_ = 0.5 * cellSize;
         level.size_ = make_int3(dimensions[0], dimensions[1], dimensions[2]);
         level.inverseCellSize_ = inverseCellSize;
         level.particleEnd_ = static_cast<int>(particleCount);
@@ -431,8 +434,12 @@ private:
         {
             levels_[levelIndex].particleBegin_ = static_cast<int>(particles_.hostSize());
             levels_[levelIndex].occupiedCellBegin_ = levels_[levelIndex].particleBegin_;
+            auto& level = levels_[levelIndex];
+            level.maximumSearchRadius_ = 0.5 * level.maximumDiameter_;
             for (const int particleIndex : particleIndices[levelIndex])
             {
+                const Real searchRadius = particles.host()[particleIndex].searchBoundingRadius();
+                level.maximumSearchRadius_ = std::max(level.maximumSearchRadius_, searchRadius);
                 particles_.host().emplace_back(particleIndex);
             }
             levels_[levelIndex].particleEnd_ = static_cast<int>(particles_.hostSize());

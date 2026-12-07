@@ -150,7 +150,7 @@ void readPositionsAndRadii(std::vector<Vec3>& positions, std::vector<Real>& radi
     for (int particleIndex = 0; particleIndex < particleCount; ++particleIndex)
     {
         positions[particleIndex] = LSParticleHost[particleIndex].position();
-        radii[particleIndex] = LSParticleHost[particleIndex].boundingRadius();
+        radii[particleIndex] = LSParticleHost[particleIndex].searchBoundingRadius();
     }
 }
 
@@ -160,7 +160,7 @@ void replaceContacts(contactContainer& destination, std::vector<contact>&& sourc
     destination.host() = std::move(source);
 }
 
-template <class ParticleStorage> void enforceInfiniteMassSlave(std::vector<particlePair>& pairs, const ParticleStorage& particles)
+void orderSpherePairs(std::vector<particlePair>& pairs, const particleContainer& particles)
 {
     const int pairCount = static_cast<int>(pairs.size());
     std::vector<unsigned char> keep(pairCount, 0);
@@ -170,13 +170,14 @@ template <class ParticleStorage> void enforceInfiniteMassSlave(std::vector<parti
     for (int pairIndex = 0; pairIndex < pairCount; ++pairIndex)
     {
         particlePair pair = pairs[pairIndex];
-        const bool masterInfiniteMass = particles.host()[pair.masterParticleIndex_].inverseMass() == 0.0;
-        const bool slaveInfiniteMass = particles.host()[pair.slaveParticleIndex_].inverseMass() == 0.0;
-        if (masterInfiniteMass && slaveInfiniteMass)
+        const particle& master = particles.host()[pair.masterParticleIndex_];
+        const particle& slave = particles.host()[pair.slaveParticleIndex_];
+        if (master.inverseMass() == 0.0 && slave.inverseMass() == 0.0)
         {
             continue;
         }
-        if (masterInfiniteMass)
+        if (!execution::ownsSpherePair(pair.masterParticleIndex_, master.radius(), master.inverseMass(),
+                                       pair.slaveParticleIndex_, slave.radius(), slave.inverseMass()))
         {
             std::swap(pair.masterParticleIndex_, pair.slaveParticleIndex_);
         }
@@ -314,13 +315,13 @@ void appendLevelSetContacts(std::vector<contact>& contacts,
     const LSParticle& slaveLSParticle = LSParticles.host()[pair.slaveParticleIndex_];
     const std::vector<LSGridNode>& gridNodes = slaveLSParticle.gridNodes();
     const Real gridNodeInverseSpacing = slaveLSParticle.gridNodeInverseSpacing();
-    const Real slaveRadiusSquared = slaveLSParticle.boundingRadius() * slaveLSParticle.boundingRadius();
+    const Real slaveSearchRadius = slaveLSParticle.searchBoundingRadius();
     const std::vector<LSSurfaceNode>& surfaceNodes = masterLSParticle.surfaceNodes();
     for (int surfaceNodeIndex = nodeBegin; surfaceNodeIndex < nodeEnd; ++surfaceNodeIndex)
     {
         const LSSurfaceNode& surfaceNode = surfaceNodes[surfaceNodeIndex];
         const Vec3 queryLocalPosition = query.relativePosition_ + query.relativeRotation_ * surfaceNode.position_;
-        if (math::normSquared(queryLocalPosition) > slaveRadiusSquared)
+        if (!execution::boundingSpheresOverlap(queryLocalPosition, 0.0, Vec3::zero(), slaveSearchRadius))
         {
             continue;
         }
@@ -514,7 +515,7 @@ int contactSearch::findContacts(contactContainer& contacts, const particleContai
     std::vector<Real> radii;
     readPositionsAndRadii(positions, radii, spheres);
     findCandidatePairs(positions, radii);
-    enforceInfiniteMassSlave(candidatePairs_, spheres);
+    orderSpherePairs(candidatePairs_, spheres);
 
     const int pairCount = static_cast<int>(candidatePairs_.size());
     std::vector<contact> detectedContacts(pairCount);
