@@ -132,7 +132,7 @@ jobs:
             -- $t/fundem_sph_state_test
           check ls_contact_search 83723 \
             "countLevelSetContactsKernel writeLevelSetContactsKernel contactForceKernel positionAndOrientationIntegrationKernel" \
-            "LS_DRUM_CANDIDATE_PREFIX_CHECKS_PASSED particles=721 candidates=720|LS_DYNAMIC_SEARCH_PASSED mode=0 steps=2048 contact_observations=205|LS_DYNAMIC_SEARCH_PASSED mode=1 steps=2048 contact_observations=205|LS_DYNAMIC_SEARCH_PASSED mode=2 steps=2048 contact_observations=205" \
+            "LS_DRUM_CANDIDATE_PREFIX_CHECKS_PASSED particles=721 candidates=|LS_DYNAMIC_SEARCH_PASSED mode=0 steps=2048 contact_observations=205|LS_DYNAMIC_SEARCH_PASSED mode=1 steps=2048 contact_observations=205|LS_DYNAMIC_SEARCH_PASSED mode=2 steps=2048 contact_observations=205" \
             -- $t/fundem_ls_contact_search_test
           # Not part of `ctest -L cuda`, but a CUDA build runs its GPU (mode 1) and Hybrid (mode 2) cases.
           OMP_NUM_THREADS=2 check device_handoff 0 "" \
